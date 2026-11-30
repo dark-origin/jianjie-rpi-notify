@@ -283,7 +283,15 @@ impl Settings {
 /// 裸模型名则遍历全部 provider 按 model id 匹配。找不到返回 None。
 fn lookup_model_credentials(model: &str) -> Option<(String, String, String)> {
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
-    let path = std::path::Path::new(&home).join(".rpi/agent/models.json");
+    lookup_model_credentials_in(std::path::Path::new(&home), model)
+}
+
+/// 按指定 home 目录查找，便于测试注入临时 models.json。
+fn lookup_model_credentials_in(
+    home: &std::path::Path,
+    model: &str,
+) -> Option<(String, String, String)> {
+    let path = home.join(".rpi/agent/models.json");
     let source = std::fs::read_to_string(path).ok()?;
     let value: Value = serde_json::from_str(&source).ok()?;
     let providers = value.get("providers")?.as_object()?;
@@ -372,18 +380,27 @@ mod tests {
 
     #[test]
     fn lookup_credentials_supports_provider_prefix() {
-        // 本机 models.json：zai 提供 glm-5.3-flash。
-        let found = lookup_model_credentials("zai/glm-5.3-flash");
+        // 测试不依赖本机 models.json：写入临时目录后用可注入 home 的内部函数验证。
+        let dir = std::env::temp_dir().join(format!("rpi-notify-test-{}", std::process::id()));
+        let rpi_dir = dir.join(".rpi/agent");
+        std::fs::create_dir_all(&rpi_dir).unwrap();
+        std::fs::write(
+            rpi_dir.join("models.json"),
+            r#"{"providers":{"zai":{"baseUrl":"https://open.bigmodel.cn/api/paas/v4","apiKey":"test-key","models":[{"id":"glm-5.3-flash"}]}}}"#,
+        )
+        .unwrap();
+        let found = lookup_model_credentials_in(&dir, "zai/glm-5.3-flash");
         assert!(found.is_some(), "provider/model 形式应能解析");
         let (base, _key, api_model) = found.unwrap();
         assert!(!base.is_empty());
         assert!(base.starts_with("https://"), "{base}");
         // api_model 必须是剥离 provider 前缀的裸名（API 请求体用）。
         assert_eq!(api_model, "glm-5.3-flash");
-        // 裸名兼容路径也应命中。
-        assert!(lookup_model_credentials("glm-5.3-flash").is_some());
+        // 裸名兼容路径也应命中（同一临时目录内遍历 provider）。
+        assert!(lookup_model_credentials_in(&dir, "glm-5.3-flash").is_some());
         // 不存在的 provider 应返回 None。
-        assert!(lookup_model_credentials("no-such-provider/glm-5.3-flash").is_none());
+        assert!(lookup_model_credentials_in(&dir, "no-such-provider/glm-5.3-flash").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
