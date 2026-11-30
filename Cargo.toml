@@ -1,0 +1,24 @@
+[package]
+name = "jianjie-feishu-notify"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Feishu group-bot notifications for rpi run events"
+readme = "README.md"
+
+[lib]
+name = "jianjie_feishu_notify"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rpi-plugin-sdk = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = { workspace = true }
+reqwest = { workspace = true }
+jiff = { version = "0.2", features = ["serde"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,3 @@
+target/*
+.rpi/extensions/.dev/*
+.rpi/.resource-lease
