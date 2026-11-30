@@ -32,14 +32,23 @@ jobs:
       - run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Stage archive
         shell: bash
+        env:
+          LIB: ${{ matrix.library }}
         run: |
           VERSION="${GITHUB_REF_NAME#jianjie-rpi-notify-v}"
           ASSET="${PACKAGE}-${VERSION}-${{ matrix.target }}.zip"
           STAGE="$(mktemp -d)"
-          cp "target/${{ matrix.target }}/release/${{ matrix.library }}" "$STAGE/"
-          cp rpi-package.json "$STAGE/" 2>/dev/null || true
+          cp "target/${{ matrix.target }}/release/$LIB" "$STAGE/"
           cp README.md LICENSE "$STAGE/"
-          cd "$STAGE" && zip -q "$OLDPWD/$ASSET" *
+          cd "$STAGE"
+          if command -v zip >/dev/null 2>&1; then
+            zip -q "$OLDPWD/$ASSET" *
+          else
+            # Windows runner 无 zip，用 PowerShell Compress-Archive（路径须为 Windows 格式）。
+            WIN_STAGE=$(cygpath -w "$STAGE")
+            WIN_ASSET=$(cygpath -w "$OLDPWD/$ASSET")
+            powershell -NoProfile -Command "Compress-Archive -Path (Join-Path '$WIN_STAGE' '*') -DestinationPath '$WIN_ASSET' -Force"
+          fi
           echo "ASSET=$ASSET" >> "$GITHUB_ENV"
           echo "STAGE=$STAGE" >> "$GITHUB_ENV"
       - name: Hashes
