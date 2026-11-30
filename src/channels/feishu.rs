@@ -369,6 +369,40 @@ mod tests {
         assert!(FeishuChannel::new("   ").is_none());
     }
 
+    /// 人工验证：向真实 webhook 发送测试卡片。运行：
+    /// cargo test feishu_manual_deliver -- --ignored --nocapture
+    /// webhook 取自 settings.json（本机配置）；无配置时跳过。
+    #[test]
+    #[ignore]
+    fn feishu_manual_deliver() {
+        let Some(url) = crate::settings::Settings::load()
+            .channels
+            .iter()
+            .find(|c| c.kind == "feishu")
+            .map(|c| c.webhook_url.clone())
+            .filter(|u| !u.is_empty())
+        else {
+            eprintln!("未配置 feishu webhook，跳过人工测试");
+            return;
+        };
+        let channel = FeishuChannel::new(&url).expect("channel");
+        let notification = Notification {
+            kind: "任务完成".into(),
+            title: "[测试] - 渠道 SDK 分层验证".into(),
+            status: "测试消息".into(),
+            event: "ManualTest".into(),
+            model: String::new(),
+            tool: String::new(),
+            cwd: std::env::current_dir()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            summary: "渠道 SDK 分层重构后的人工验证消息。收到即代表飞书链路正常。".into(),
+            timestamp: "manual-test".into(),
+        };
+        channel.deliver(&notification).expect("deliver");
+        println!("已投递测试卡片到 feishu webhook");
+    }
+
     #[test]
     fn render_card_replaces_variables() {
         let card = render_card(&sample("任务完成"));
