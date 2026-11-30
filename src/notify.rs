@@ -130,6 +130,25 @@ impl Sender {
     }
 }
 
+/// 摘要失败原因的卡片摘要：只保留类别与 HTTP 状态码，
+/// 详细的响应体/错误链路写 stderr 日志，不在卡片展开。
+fn summarize_failure_reason(reason: &str) -> String {
+    if let Some(rest) = reason.strip_prefix("HTTP ") {
+        let status = rest.split([':', ' ']).next().unwrap_or(rest);
+        return format!("模型请求返回 HTTP {status}");
+    }
+    let brief = match reason {
+        r if r.contains("请求超时") => "模型请求超时",
+        r if r.contains("连接失败") => "模型服务连接失败",
+        r if r.contains("凭据缺失") => "模型凭据缺失",
+        r if r.contains("响应解析失败") || r.contains("响应无正文") => {
+            "模型响应格式异常"
+        }
+        _ => "摘要请求失败",
+    };
+    brief.to_string()
+}
+
 /// 任务完成卡 LLM 摘要：成功替换正文；失败时卡片分区展示错误与原文，
 /// 同时写 stderr（TUI 会显示）。
 fn summarize_card(mut queued: Queued, settings: &Settings) -> Queued {
@@ -168,11 +187,12 @@ fn summarize_card(mut queued: Queued, settings: &Settings) -> Queued {
             }
         }
         Err(reason) => {
+            // 摘要请求失败（含非 200）：卡片分区展示错误与原始正文两种数据；
+            // 详情仅写 stderr（TUI 可查），不进卡片。
             eprintln!(
                 "[rpi-notify] 摘要失败（model={}）：{reason}",
                 settings.summarizer.model
             );
-            // 失败：换用错误模板重建卡片（红色头部 + 字段区），摘要区展示错误与原文分区。
             let variables = TemplateVariables {
                 title: title("任务完成·摘要失败", &queued.session),
                 status: "摘要失败".into(),
@@ -181,8 +201,8 @@ fn summarize_card(mut queued: Queued, settings: &Settings) -> Queued {
                 tool: String::new(),
                 cwd: queued.session.clone(),
                 summary: format!(
-                    "**摘要失败**：{}\n---\n以下为原始 agent 信息：\n\n{}",
-                    clip(&reason, 400),
+                    "**摘要失败**：{}（详情见宿主日志）\n---\n以下为原始 agent 信息：\n\n{}",
+                    summarize_failure_reason(&reason),
                     clip(&raw, settings.max_result_length)
                 ),
                 timestamp: chrono_like_now(),
@@ -572,6 +592,21 @@ mod tests {
         let text = "api_key: sk-123\ntoken = abc123\n普通: 保留";
         let output = clip(text, 200);
         assert!(output.contains("api_key: sk-123"), "{output}");
+    }
+
+    #[test]
+    fn summarize_failure_reason_is_brief_and_hides_response_body() {
+        // HTTP 错误只保留状态码，不携带响应体（响应体可能回显请求内容）。
+        assert_eq!(
+            summarize_failure_reason("HTTP 401 Unauthorized: {\"error\":{\"msg\":\"bad key\"}}"),
+            "模型请求返回 HTTP 401"
+        );
+        assert_eq!(summarize_failure_reason("请求超时"), "模型请求超时");
+        assert_eq!(
+            summarize_failure_reason("凭据缺失：models.json 未找到该模型的 provider"),
+            "模型凭据缺失"
+        );
+        assert_eq!(summarize_failure_reason("其他奇怪错误"), "摘要请求失败");
     }
 
     #[test]
