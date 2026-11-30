@@ -57,7 +57,8 @@ pub(crate) const DEFAULT_SUMMARY_PROMPT: &str = "你是开发会话的总结助�
 impl Default for Summarizer {
     fn default() -> Self {
         Self {
-            enabled: true,
+            // 默认关闭：摘要属外发行为，需显式启用（review P1：避免未脱敏原文默认外发）。
+            enabled: false,
             model: "glm-5.3-flash".into(),
             max_tokens: 2_048,
             timeout: Duration::from_secs(120),
@@ -174,7 +175,7 @@ impl Settings {
         self.request_timeout = Duration::from_secs(file.request_timeout_secs.unwrap_or(30));
         self.dedupe_ttl = Duration::from_secs(file.dedupe_ttl_secs.unwrap_or(10));
         self.alert_dedupe = Duration::from_secs(file.alert_dedupe_secs.unwrap_or(600));
-            self.max_field_length = file.max_field_length.unwrap_or(self.max_field_length);
+        self.max_field_length = file.max_field_length.unwrap_or(self.max_field_length);
         self.max_result_length = file.max_result_length.unwrap_or(self.max_result_length);
         if let Some(templates) = &file.templates {
             self.templates.extend(templates.clone());
@@ -206,8 +207,7 @@ impl Settings {
     /// 从 rpi 的 models.json 解析摘要模型的 endpoint 与 key。
     /// 找不到 provider/model 时保持空串：发送侧视为摘要不可用，回退原文。
     fn resolve_summarizer_credentials(&mut self) {
-        let Some((base_url, api_key)) = lookup_model_credentials(&self.summarizer.model)
-        else {
+        let Some((base_url, api_key)) = lookup_model_credentials(&self.summarizer.model) else {
             self.summarizer.enabled = false;
             return;
         };
@@ -236,8 +236,7 @@ impl Settings {
 /// 在 rpi 的 models.json 中按模型 ID 查找 OpenAI 兼容 endpoint 与 key。
 /// 兼容 providers 为对象（id → 配置）的当前格式；找不到返回 None。
 fn lookup_model_credentials(model_id: &str) -> Option<(String, String)> {
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))?;
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
     let path = std::path::Path::new(&home).join(".rpi/agent/models.json");
     let source = std::fs::read_to_string(path).ok()?;
     let value: Value = serde_json::from_str(&source).ok()?;
@@ -253,7 +252,10 @@ fn lookup_model_credentials(model_id: &str) -> Option<(String, String)> {
             .iter()
             .any(|m| m.get("id").and_then(Value::as_str) == Some(model_id))
         {
-            return Some((base.trim().trim_end_matches('/').to_string(), key.to_string()));
+            return Some((
+                base.trim().trim_end_matches('/').to_string(),
+                key.to_string(),
+            ));
         }
     }
     None
@@ -288,12 +290,15 @@ mod tests {
     #[test]
     fn summarizer_defaults_reference_flash_model() {
         let s = Summarizer::default();
-        assert!(s.enabled);
+        assert!(!s.enabled);
         assert_eq!(s.model, "glm-5.3-flash");
         assert!(s.base_url.is_empty());
         // 空提示词回退内置默认。
         assert_eq!(s.effective_prompt(), DEFAULT_SUMMARY_PROMPT);
-        let custom = Summarizer { prompt: " 自定义 ".into(), ..s };
+        let custom = Summarizer {
+            prompt: " 自定义 ".into(),
+            ..s
+        };
         assert_eq!(custom.effective_prompt(), "自定义");
     }
 }

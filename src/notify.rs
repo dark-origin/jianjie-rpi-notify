@@ -5,7 +5,7 @@
 use rpi_plugin_sdk::EventTag;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::mpsc::{Receiver, Sender as StdSender};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,21 +18,27 @@ struct Queued {
     card: Value,
     /// 卡片类型标签，用于日志。
     kind: &'static str,
-    /// 原始 assistant 正文，供任务完成卡摘要用；其余卡为空。
+    /// 已脱敏限长的 assistant 正文，供任务完成卡摘要用；其余卡为空。
     raw: String,
     /// 卡片标题中的会话名，摘要成功后重建标题用。
     session: String,
+    /// 稳定去重键：由事件类型、会话与正文摘要构成，不含展示时间戳。
+    stable_key: String,
 }
 
 /// 后台发送器：事件处理器持有入队端，工作线程持有 HTTP 客户端。
 pub(crate) struct Sender {
-    tx: StdSender<Queued>,
-    /// 工作线程停止信号。
+    /// 入队端；`stop()` 时 drop 以唤醒并结束工作线程。
+    tx: Mutex<Option<std::sync::mpsc::SyncSender<Queued>>>,
+    /// 工作线程停止信号；置位后到达的积压条目直接丢弃。
     stop: Arc<Mutex<bool>>,
     join: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// 配置副本，供处理器判断去重窗口与开关。
     settings: Settings,
 }
+
+/// 队列容量：满时新卡片直接丢弃，保证事件处理器快速返回（P2：有界积压）。
+const QUEUE_CAPACITY: usize = 16;
 
 impl Sender {
     /// 启动工作线程；webhook 未配置或总开关关闭时返回 None（静默降级）。
@@ -40,7 +46,7 @@ impl Sender {
         if !settings.enabled || settings.webhook_url.is_empty() {
             return None;
         }
-        let (tx, rx) = std::sync::mpsc::channel::<Queued>();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Queued>(QUEUE_CAPACITY);
         let stop = Arc::new(Mutex::new(false));
         let client = reqwest::blocking::Client::builder()
             .timeout(settings.request_timeout)
@@ -53,36 +59,66 @@ impl Sender {
             .spawn(move || worker(rx, client, worker_settings, worker_stop))
             .ok()?;
         Some(Self {
-            tx,
+            tx: Mutex::new(Some(tx)),
             stop,
             join: Mutex::new(Some(join)),
             settings,
         })
     }
 
-    /// 入队一张卡片；队列关闭或已停止时静默丢弃。
-    pub fn send(&self, kind: &'static str, card: Value) {
-        let _ = self.tx.send(Queued {
-            card,
-            kind,
-            raw: String::new(),
-            session: String::new(),
-        });
+    /// 入队一张卡片；队列已关闭、已停止或满时静默丢弃（不阻塞宿主）。
+    pub fn send(&self, kind: &'static str, card: Value, stable_key: String) {
+        let _ = self
+            .tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|tx| {
+                tx.try_send(Queued {
+                    card,
+                    kind,
+                    raw: String::new(),
+                    session: String::new(),
+                    stable_key,
+                })
+                .err()
+                .filter(|error| !matches!(error, std::sync::mpsc::TrySendError::Disconnected(_)))
+                .map(|_| {
+                    eprintln!("[feishu-notify] queue full, dropped card ({kind})");
+                })
+            });
     }
 
     /// 入队一张带原文的任务完成卡，发送线程先做 LLM 摘要再推送。
-    pub fn send_summary(&self, card: Value, raw: String, session: String) {
-        let _ = self.tx.send(Queued {
-            card,
-            kind: "任务完成",
-            raw,
-            session,
-        });
+    /// 原文入队前先脱敏并限长，避免积压条目占用过多内存、防止外发泄露。
+    pub fn send_summary(&self, card: Value, raw: String, session: String, stable_key: String) {
+        let raw = redact(&raw, self.settings.max_result_length);
+        let _ = self
+            .tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|tx| {
+                tx.try_send(Queued {
+                    card,
+                    kind: "任务完成",
+                    raw,
+                    session,
+                    stable_key,
+                })
+                .err()
+                .filter(|error| !matches!(error, std::sync::mpsc::TrySendError::Disconnected(_)))
+                .map(|_| {
+                    eprintln!("[feishu-notify] queue full, dropped card (任务完成)");
+                })
+            });
     }
 
-    /// 通知工作线程尽快退出；通道内未发送的卡片直接丢弃。
+    /// 通知工作线程尽快退出：置停止标志并关闭通道（唤醒空队列上的 recv），
+    /// 通道内未发送的卡片由工作线程丢弃。
     pub fn stop(&self) {
         *self.stop.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        self.tx.lock().unwrap_or_else(|p| p.into_inner()).take();
     }
 
     /// 等待工作线程退出；仅在宿主 shutdown 阶段调用。
@@ -97,6 +133,7 @@ impl Sender {
 /// 任务完成卡 LLM 摘要：成功替换正文；失败时卡片分区展示错误与原文，
 /// 同时写 stderr（TUI 会显示）。
 fn summarize_card(mut queued: Queued, settings: &Settings) -> Queued {
+    // 入队时已脱敏限长，这里直接取用；外发请求内容不含未脱敏原文。
     let raw = std::mem::take(&mut queued.raw);
     if raw.trim().is_empty() {
         return queued;
@@ -131,7 +168,10 @@ fn summarize_card(mut queued: Queued, settings: &Settings) -> Queued {
             }
         }
         Err(reason) => {
-            eprintln!("[feishu-notify] 摘要失败（model={}）：{reason}", settings.summarizer.model);
+            eprintln!(
+                "[feishu-notify] 摘要失败（model={}）：{reason}",
+                settings.summarizer.model
+            );
             // 失败：换用错误模板重建卡片（红色头部 + 字段区），摘要区展示错误与原文分区。
             let variables = TemplateVariables {
                 title: title("任务完成·摘要失败", &queued.session),
@@ -180,7 +220,7 @@ fn llm_summarize(raw: &str, settings: &Settings) -> Result<String, String> {
         .bearer_auth(&sum.api_key)
         .json(&body)
         .send()
-        .map_err(|e| format!("请求失败：{e}"))?;
+        .map_err(|error| describe_reqwest_error(&error))?;
     let status = response.status();
     if !status.is_success() {
         let body = response.text().unwrap_or_default();
@@ -210,9 +250,18 @@ fn bound_context(text: &str, limit: usize) -> String {
 }
 
 /// 工作线程主循环：收卡片、去重、发 webhook。
-fn worker(rx: Receiver<Queued>, client: reqwest::blocking::Client, settings: Settings, stop: Arc<Mutex<bool>>) {
+fn worker(
+    rx: Receiver<Queued>,
+    client: reqwest::blocking::Client,
+    settings: Settings,
+    stop: Arc<Mutex<bool>>,
+) {
     let dedupe = Arc::new(Mutex::new(HashMap::<String, Instant>::new()));
-    while let Ok(queued) = rx.recv() {
+    loop {
+        let queued = match rx.recv() {
+            Ok(queued) => queued,
+            Err(_) => break, // 通道关闭（stop）：立即退出，积压丢弃。
+        };
         if *stop.lock().unwrap_or_else(|p| p.into_inner()) {
             break;
         }
@@ -227,30 +276,49 @@ fn worker(rx: Receiver<Queued>, client: reqwest::blocking::Client, settings: Set
         } else {
             queued
         };
-        let key = dedupe_key(&queued.card);
-        if is_duplicate(&dedupe, &key, ttl) {
+        if is_duplicate(&dedupe, &queued.stable_key, ttl) {
             continue;
         }
         if let Err(error) = post(&client, &settings.webhook_url, &queued.card) {
-            eprintln!("[feishu-notify] send failed ({}/{}): {error}", queued.kind, key);
+            eprintln!(
+                "[feishu-notify] send failed ({}/{}): {error}",
+                queued.kind,
+                clip(&queued.stable_key, 60)
+            );
         }
     }
 }
 
-/// webhook POST；失败原样返回错误，由调用方记 stderr。
+/// webhook POST；错误信息不含 URL（凭据在 URL 中，不进日志），
+/// 也不含远端响应正文（避免远端回显内容落日志）。
 fn post(client: &reqwest::blocking::Client, url: &str, card: &Value) -> Result<(), String> {
     let response = client
         .post(url)
         .json(&envelope(card))
         .send()
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| describe_reqwest_error(&error))?;
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().unwrap_or_default();
-        // 响应体可能带敏感信息，只取前 200 字符。
-        return Err(format!("HTTP {status}: {}", clip(&body, 200)));
+        return Err(format!("HTTP {status}"));
     }
     Ok(())
+}
+
+/// 描述 reqwest 错误但剥离 URL 与请求体：webhook 凭据在 URL 中，绝不入日志。
+fn describe_reqwest_error(error: &reqwest::Error) -> String {
+    if error.is_timeout() {
+        return "请求超时".into();
+    }
+    if error.is_connect() {
+        return "连接失败".into();
+    }
+    if let Some(status) = error.status() {
+        return format!("HTTP {status}");
+    }
+    if error.is_body() || error.is_decode() {
+        return "响应解析失败".into();
+    }
+    "请求失败".into()
 }
 
 /// 飞书机器人信封：交互卡片固定 `msg_type: interactive`。
@@ -258,17 +326,10 @@ pub(crate) fn envelope(card: &Value) -> Value {
     json!({ "msg_type": "interactive", "card": card })
 }
 
-/// 去重键：卡片标题（事件类型 + 会话）与摘要的组合摘要。
-fn dedupe_key(card: &Value) -> String {
-    let title = card
-        .pointer("/header/title/content")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let summary = card
-        .pointer("/body/elements")
-        .map(|elements| elements.to_string())
-        .unwrap_or_default();
-    format!("{title}|{summary}")
+/// 稳定去重键：事件类型 + 会话 + 正文内容摘要，不含展示时间戳，
+/// 因此同窗口内仅时间戳不同的重复告警会被正确拦截。
+fn stable_dedupe_key(kind: &str, session: &str, content: &str) -> String {
+    format!("{kind}|{session}|{}", clip(content, 200))
 }
 
 /// 窗口内出现过相同键则视为重复；顺带清理过期条目。
@@ -298,8 +359,10 @@ pub(crate) fn clip(value: &str, limit: usize) -> String {
         .lines()
         .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
         .collect::<Vec<_>>()
-        .join("
-");
+        .join(
+            "
+",
+        );
     if text.chars().count() <= limit {
         return text;
     }
@@ -322,7 +385,14 @@ pub(crate) fn redact(value: &str, limit: usize) -> String {
 /// 单行脱敏：`key: value` / `key=value` 且 key 为敏感键名时替换值。
 fn redact_line(line: &str) -> String {
     const KEYS: [&str; 8] = [
-        "api_key", "apikey", "authorization", "password", "passwd", "secret", "token", "api-key",
+        "api_key",
+        "apikey",
+        "authorization",
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "api-key",
     ];
     for separator in [": ", ":"] {
         if let Some((key, _rest)) = line.split_once(separator) {
@@ -366,9 +436,7 @@ fn is_assistant(value: &Value) -> bool {
         value.get("role").and_then(Value::as_str),
     ) {
         (Some("assistant"), _) | (_, Some("assistant")) => true,
-        (None, None) => {
-            value.get("stopReason").is_some() || value.get("stop_reason").is_some()
-        }
+        (None, None) => value.get("stopReason").is_some() || value.get("stop_reason").is_some(),
         _ => false,
     }
 }
@@ -435,11 +503,9 @@ fn on_agent_settled(event, owner) {
     let session = std::env::current_dir()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|_| "未知目录".into());
-    // AgentSettled 无正文载荷；摘要取本轮最后一次 assistant 文本由 MessageEnd 缓存。
-    let summary = LAST_ASSISTANT
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone()
+    // AgentSettled 无正文载荷；摘要取本轮最后一次 assistant 文本由 MessageEnd 缓存，
+    // 缓存键含 owner 与会话：跨注册/跨会话不串用；取后即消费。
+    let summary = take_cached_assistant(owner as usize, &session)
         .unwrap_or_else(|| "任务已完成（无可用正文摘要）".into());
     let card = card(
         "任务完成",
@@ -450,13 +516,32 @@ fn on_agent_settled(event, owner) {
         "已完成",
         &sender.settings,
     );
-    sender.send_summary(card, summary, session);
+    let key = stable_dedupe_key("任务完成", &session, &summary);
+    sender.send_summary(card, summary, session, key);
     0
 }
 }
 
-/// 最近一次 assistant 正文缓存：MessageEnd 记录，AgentSettled 消费。
-static LAST_ASSISTANT: Mutex<Option<String>> = Mutex::new(None);
+/// 最近一次 assistant 正文缓存：按 (owner, 会话) 归属，结算时消费。
+type AssistantCache = std::collections::HashMap<(usize, String), String>;
+static LAST_ASSISTANT: std::sync::LazyLock<Mutex<AssistantCache>> =
+    std::sync::LazyLock::new(|| Mutex::new(AssistantCache::new()));
+
+/// 写入当前注册 + 会话的缓存；结算时由 take_cached_assistant 取走。
+fn cache_assistant(owner: usize, session: &str, text: String) {
+    LAST_ASSISTANT
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert((owner, session.to_string()), text);
+}
+
+/// 取走并移除当前注册 + 会话的缓存正文（结算消费，避免重复使用旧正文）。
+fn take_cached_assistant(owner: usize, session: &str) -> Option<String> {
+    LAST_ASSISTANT
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&(owner, session.to_string()))
+}
 
 rpi_plugin_sdk::event_handler! {
 fn on_message_end(event, owner) {
@@ -472,18 +557,19 @@ fn on_message_end(event, owner) {
         return 0;
     }
     let text = assistant_text(&value);
-    *LAST_ASSISTANT.lock().unwrap_or_else(|p| p.into_inner()) = Some(text.clone());
-    // stopReason=error 时补发红色告警卡（走 sender 的独立告警去重窗口由调用方判断）。
+    let session = std::env::current_dir()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| "未知目录".into());
+    cache_assistant(owner as usize, &session, text.clone());
+    // stopReason=error 时补发红色告警卡（独立告警去重窗口）。
     if is_error_stop(&value) {
         if let Some(sender) = &registration.sender {
-            let session = std::env::current_dir()
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|_| "未知目录".into());
             let stop = value
                 .get("stopReason")
                 .or_else(|| value.get("stop_reason"))
                 .and_then(Value::as_str)
                 .unwrap_or("error");
+            let key = stable_dedupe_key("错误告警", &session, &format!("{stop}|{text}"));
             sender.send(
                 "错误告警",
                 card(
@@ -495,6 +581,7 @@ fn on_message_end(event, owner) {
                     "异常终止",
                     &sender.settings,
                 ),
+                key,
             );
         }
     }
@@ -556,5 +643,47 @@ mod tests {
         let seen = Mutex::new(HashMap::new());
         assert!(!is_duplicate(&seen, "k", Duration::from_secs(10)));
         assert!(is_duplicate(&seen, "k", Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn stable_key_ignores_timestamp_display() {
+        // 同事件内容两次（展示时间戳不同）生成同一去重键。
+        let k1 = stable_dedupe_key("错误告警", "C:\\demo", "error|boom");
+        let k2 = stable_dedupe_key("错误告警", "C:\\demo", "error|boom");
+        assert_eq!(k1, k2);
+    }
+
+    #[test]
+    fn assistant_cache_is_per_owner_and_session_and_consumed() {
+        cache_assistant(1, "C:\\a", "A 的正文".into());
+        cache_assistant(2, "C:\\a", "B 的正文".into());
+        // 不同 owner 不串用。
+        assert_eq!(
+            take_cached_assistant(2, "C:\\a").as_deref(),
+            Some("B 的正文")
+        );
+        // 消费后不残留（同一会话重复结算不再拿到旧正文）。
+        assert_eq!(take_cached_assistant(2, "C:\\a"), None);
+        assert_eq!(
+            take_cached_assistant(1, "C:\\a").as_deref(),
+            Some("A 的正文")
+        );
+    }
+
+    #[test]
+    fn reqwest_error_description_hides_url() {
+        // 真实连接失败（回环保留端口）：描述不得包含 URL 与凭据。
+        let client = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_millis(500))
+            .build()
+            .expect("client");
+        let text = describe_reqwest_error(
+            &client
+                .post("https://127.0.0.1:1/open-apis/bot/v2/hook/SECRET-TOKEN")
+                .send()
+                .unwrap_err(),
+        );
+        assert!(!text.contains("SECRET-TOKEN"), "{text}");
+        assert!(!text.contains("127.0.0.1"), "{text}");
     }
 }

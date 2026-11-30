@@ -34,9 +34,7 @@ fn lookup(owner: *mut std::ffi::c_void) -> Option<std::sync::Arc<Registration>> 
 
 fn insert(owner: *mut std::ffi::c_void, registration: std::sync::Arc<Registration>) -> bool {
     let mut registrations = REGISTRATIONS.lock().unwrap_or_else(|p| p.into_inner());
-    registrations
-        .insert(owner as usize, registration)
-        .is_none()
+    registrations.insert(owner as usize, registration).is_none()
 }
 
 fn remove(owner: *mut std::ffi::c_void) -> Option<std::sync::Arc<Registration>> {
@@ -46,7 +44,7 @@ fn remove(owner: *mut std::ffi::c_void) -> Option<std::sync::Arc<Registration>> 
         .remove(&(owner as usize))
 }
 
-/// 事件订阅清单由 notify 模块提供（宏生成的处理器不跨模块导出）。
+// 事件订阅清单由 notify 模块提供（宏生成的处理器不跨模块导出）。
 
 /// 统一 C ABI 入口：解析配置、启动发送线程并订阅事件。
 fn register(api: &PluginApi, cleanup: Option<lifecycle::Register>) -> i32 {
