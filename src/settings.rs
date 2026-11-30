@@ -57,7 +57,7 @@ pub(crate) const DEFAULT_SUMMARY_PROMPT: &str = "你是开发会话的总结助�
 impl Default for Summarizer {
     fn default() -> Self {
         Self {
-            // 默认关闭：摘要属外发行为，需显式启用（review P1：避免未脱敏原文默认外发）。
+            // 默认关闭：摘要属外发行为，需显式启用。
             enabled: false,
             model: "glm-5.3-flash".into(),
             max_tokens: 2_048,

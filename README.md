@@ -38,7 +38,7 @@ webhook 未配置或 `enabled: false` 时扩展静默降级：注册照常完成
 ## 行为约束
 
 - 事件处理器只入队，HTTP 发送在独立线程执行；失败仅写 stderr，不阻塞宿主。
-- 卡片摘要经脱敏处理：`api_key` / `token` / `password` / `secret` / `authorization` 等键值替换为 `[redacted]`。
+- 卡片与摘要内容按 `max_result_length` 截断；本扩展不做内容脱敏，敏感信息请勿让 agent 写入会话正文。
 - 相同卡片在 `dedupe_ttl_secs` 窗口内不重复推送。
 
 ## LLM 摘要（默认关闭，需显式启用）
@@ -62,6 +62,6 @@ webhook 未配置或 `enabled: false` 时扩展静默降级：注册照常完成
 }
 ```
 
-- **发送的数据**：本轮最后一条 assistant 正文，先经脱敏（`api_key` / `token` / `password` 等键值替换为 `[redacted]`）并按 `max_result_length` 限长后再截取 `max_context_chars` 送入模型；凭据不发送，仅以 Bearer 头认证。
+- **发送的数据**：本轮最后一条 assistant 正文（不做脱敏），按 `max_result_length` 限长后截取 `max_context_chars` 送入模型；凭据不发送，仅以 Bearer 头认证。
 - **凭据来源**：运行时从 `~/.rpi/agent/models.json` 按 `model` ID 解析 provider 的 `baseUrl` 与 `apiKey`，不写入日志。
-- **失败回退**：`enabled: false`、凭据缺失或请求失败时，卡片直推已脱敏的原文截断，并在卡片分区展示失败原因；错误仅写 stderr，不阻塞宿主。
+- **失败回退**：`enabled: false`、凭据缺失或请求失败时，卡片直推原文截断，并在卡片分区展示失败原因；错误仅写 stderr，不阻塞宿主。

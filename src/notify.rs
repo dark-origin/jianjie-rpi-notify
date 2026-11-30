@@ -18,7 +18,7 @@ struct Queued {
     card: Value,
     /// 卡片类型标签，用于日志。
     kind: &'static str,
-    /// 已脱敏限长的 assistant 正文，供任务完成卡摘要用；其余卡为空。
+    /// 限长后的 assistant 正文，供任务完成卡摘要用；其余卡为空。
     raw: String,
     /// 卡片标题中的会话名，摘要成功后重建标题用。
     session: String,
@@ -90,9 +90,9 @@ impl Sender {
     }
 
     /// 入队一张带原文的任务完成卡，发送线程先做 LLM 摘要再推送。
-    /// 原文入队前先脱敏并限长，避免积压条目占用过多内存、防止外发泄露。
+    /// 原文入队前先限长，避免积压条目占用过多内存。
     pub fn send_summary(&self, card: Value, raw: String, session: String, stable_key: String) {
-        let raw = redact(&raw, self.settings.max_result_length);
+        let raw = clip(&raw, self.settings.max_result_length);
         let _ = self
             .tx
             .lock()
@@ -133,7 +133,7 @@ impl Sender {
 /// 任务完成卡 LLM 摘要：成功替换正文；失败时卡片分区展示错误与原文，
 /// 同时写 stderr（TUI 会显示）。
 fn summarize_card(mut queued: Queued, settings: &Settings) -> Queued {
-    // 入队时已脱敏限长，这里直接取用；外发请求内容不含未脱敏原文。
+    // 入队时已限长，这里直接取用。
     let raw = std::mem::take(&mut queued.raw);
     if raw.trim().is_empty() {
         return queued;
@@ -156,7 +156,7 @@ fn summarize_card(mut queued: Queued, settings: &Settings) -> Queued {
                         if let Some(content) = element.get_mut("content") {
                             *content = Value::String(format!(
                                 "**摘要**\n\n{}",
-                                redact(&summary, settings.max_result_length)
+                                clip(&summary, settings.max_result_length)
                             ));
                         }
                         break;
@@ -182,8 +182,8 @@ fn summarize_card(mut queued: Queued, settings: &Settings) -> Queued {
                 cwd: queued.session.clone(),
                 summary: format!(
                     "**摘要失败**：{}\n---\n以下为原始 agent 信息：\n\n{}",
-                    redact(&reason, 400),
-                    redact(&raw, settings.max_result_length)
+                    clip(&reason, 400),
+                    clip(&raw, settings.max_result_length)
                 ),
                 timestamp: chrono_like_now(),
             };
@@ -371,49 +371,6 @@ pub(crate) fn clip(value: &str, limit: usize) -> String {
     text
 }
 
-/// 截断并清理常见凭据形态（api key / token / password）；先按行脱敏再截断。
-pub(crate) fn redact(value: &str, limit: usize) -> String {
-    let lines: Vec<&str> = value.lines().collect();
-    let output = lines
-        .iter()
-        .map(|line| redact_line(line))
-        .collect::<Vec<_>>()
-        .join("\n");
-    clip(&output, limit)
-}
-
-/// 单行脱敏：`key: value` / `key=value` 且 key 为敏感键名时替换值。
-fn redact_line(line: &str) -> String {
-    const KEYS: [&str; 8] = [
-        "api_key",
-        "apikey",
-        "authorization",
-        "password",
-        "passwd",
-        "secret",
-        "token",
-        "api-key",
-    ];
-    for separator in [": ", ":"] {
-        if let Some((key, _rest)) = line.split_once(separator) {
-            let bare = key.trim().trim_matches('"').to_lowercase();
-            let bare = bare.rsplit(' ').next().unwrap_or("");
-            if KEYS.contains(&bare) {
-                return format!("{key}{separator}[redacted]");
-            }
-        }
-    }
-    for separator in ["= ", "="] {
-        if let Some((key, _)) = line.split_once(separator) {
-            let bare = key.trim().trim_matches('"').to_lowercase();
-            if KEYS.contains(&bare.as_str()) {
-                return format!("{key}{separator}[redacted]");
-            }
-        }
-    }
-    line.to_string()
-}
-
 /// 从 MessageEnd 的 `AgentMessage` JSON 里抽 assistant 文本（text 块拼接）。
 pub(crate) fn assistant_text(value: &Value) -> String {
     let mut text = String::new();
@@ -510,7 +467,7 @@ fn on_agent_settled(event, owner) {
     let card = card(
         "任务完成",
         &session,
-        redact(&summary, sender.settings.max_result_length),
+        clip(&summary, sender.settings.max_result_length),
         "",
         "",
         "已完成",
@@ -575,7 +532,7 @@ fn on_message_end(event, owner) {
                 card(
                     "错误告警",
                     &session,
-                    redact(&format!("停止原因：{stop}\n\n{text}"), sender.settings.max_result_length),
+                    clip(&format!("停止原因：{stop}\n\n{text}"), sender.settings.max_result_length),
                     "",
                     "",
                     "异常终止",
@@ -611,13 +568,10 @@ mod tests {
     }
 
     #[test]
-    fn redact_hides_sensitive_values() {
+    fn clip_truncates_multiline_content() {
         let text = "api_key: sk-123\ntoken = abc123\n普通: 保留";
-        let output = redact(text, 200);
-        assert!(output.contains("api_key: [redacted]"), "{output}");
-        assert!(output.contains("token = [redacted]"), "{output}");
-        assert!(output.contains("普通: 保留"), "{output}");
-        assert!(!output.contains("sk-123"));
+        let output = clip(text, 200);
+        assert!(output.contains("api_key: sk-123"), "{output}");
     }
 
     #[test]
