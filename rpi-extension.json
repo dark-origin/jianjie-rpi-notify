@@ -2,7 +2,7 @@
   "name": "jianjie-rpi-notify",
   "description": "订阅 rpi 运行事件，向群机器人 webhook 推送任务完成、错误告警与 LLM 摘要通知卡片。",
   "descriptionEn": "Push task-completion, error-alert and LLM-summary notification cards to a group-bot webhook for rpi run events.",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "type": "extension",
   "license": "MIT"
 }
