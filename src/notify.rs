@@ -224,7 +224,7 @@ fn llm_summarize(raw: &str, settings: &Settings) -> Result<String, String> {
     }
     let context = bound_context(raw, sum.max_context_chars);
     let body = serde_json::json!({
-        "model": sum.model,
+        "model": sum.api_model,
         "max_tokens": sum.max_tokens,
         "messages": [
             {"role": "system", "content": sum.effective_prompt()},
@@ -639,11 +639,12 @@ mod tests {
 
     #[test]
     fn clear_cache_for_owner_removes_only_that_owner() {
-        cache_assistant(1, "C:\\a", "A".into(), 100);
-        cache_assistant(2, "C:\\a", "B".into(), 100);
-        clear_cache_for_owner(1);
-        assert_eq!(take_cached_assistant(1, "C:\\a"), None);
-        assert_eq!(take_cached_assistant(2, "C:\\a").as_deref(), Some("B"));
+        // 用独立键避免与其他测试并行共享全局 static 的交叉干扰。
+        cache_assistant(101, "T1", "A".into(), 100);
+        cache_assistant(102, "T1", "B".into(), 100);
+        clear_cache_for_owner(101);
+        assert_eq!(take_cached_assistant(101, "T1"), None);
+        assert_eq!(take_cached_assistant(102, "T1").as_deref(), Some("B"));
     }
 
     #[test]
@@ -692,17 +693,17 @@ mod tests {
 
     #[test]
     fn assistant_cache_is_per_owner_and_session_and_consumed() {
-        cache_assistant(1, "C:\\a", "A 的正文".into(), 8000);
-        cache_assistant(2, "C:\\a", "B 的正文".into(), 8000);
+        cache_assistant(201, "T2", "A 的正文".into(), 8000);
+        cache_assistant(202, "T2", "B 的正文".into(), 8000);
         // 不同 owner 不串用。
         assert_eq!(
-            take_cached_assistant(2, "C:\\a").as_deref(),
+            take_cached_assistant(202, "T2").as_deref(),
             Some("B 的正文")
         );
         // 消费后不残留（同一会话重复结算不再拿到旧正文）。
-        assert_eq!(take_cached_assistant(2, "C:\\a"), None);
+        assert_eq!(take_cached_assistant(202, "T2"), None);
         assert_eq!(
-            take_cached_assistant(1, "C:\\a").as_deref(),
+            take_cached_assistant(201, "T2").as_deref(),
             Some("A 的正文")
         );
     }
