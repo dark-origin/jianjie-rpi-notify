@@ -56,8 +56,7 @@ webhook 未配置或 `enabled: false` 时扩展静默降级：注册照常完成
     "max_tokens": 2048,
     "timeout_secs": 120,
     "max_context_chars": 16000,
-    "prompt": "（可选，自定义提示词；缺省用内置四段式）",
-    "prompt_file": "（可选，与 prompt 二选一）"
+    "prompt": "（可选，自定义提示词；缺省用内置四段式）"
   }
 }
 ```

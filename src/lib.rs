@@ -1,4 +1,4 @@
-//! 通知扩展（群机器人 webhook）。。
+//! 通知扩展（群机器人 webhook）。
 //!
 //! 订阅 rpi 的任务完成、错误、工具审批与 UI 提问事件，组装即时消息交互卡片
 //! 后由后台线程通过 webhook 发送。处理器只入队，不阻塞宿主 fan-out。
@@ -85,9 +85,12 @@ extern "C" fn begin_shutdown(owner: *mut std::ffi::c_void) {
 extern "C" fn finish_shutdown(owner: *mut std::ffi::c_void) -> i32 {
     if let Some(registration) = remove(owner) {
         if let Some(sender) = &registration.sender {
+            sender.stop();
             sender.join();
         }
     }
+    // 清理该注册的 assistant 正文缓存，避免跨注册驻留内存。
+    notify::clear_cache_for_owner(owner as usize);
     0
 }
 

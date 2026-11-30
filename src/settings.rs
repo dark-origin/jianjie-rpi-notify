@@ -7,7 +7,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 /// 全部配置项；解析失败逐项回退默认值，扩展照常启动。
-#[derive(Clone, Debug)]
+/// 手动实现 Debug：webhook_url / api_key / base_url 不入日志。
+#[derive(Clone)]
 pub(crate) struct Settings {
     /// 总开关；false 时所有通知静默。
     pub enabled: bool,
@@ -30,7 +31,7 @@ pub(crate) struct Settings {
 }
 
 /// LLM 摘要配置：模型凭据来自 rpi 的 models.json，模型名可覆盖。
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct Summarizer {
     /// 是否启用摘要；false 时任务完成卡直推原文截断。
     pub enabled: bool,
@@ -98,6 +99,39 @@ impl Default for Settings {
     }
 }
 
+/// 敏感字段的安全 Debug 输出：webhook_url / api_key / base_url 不入日志。
+impl std::fmt::Debug for Settings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Settings")
+            .field("enabled", &self.enabled)
+            .field("webhook_url", &"[redacted]")
+            .field("request_timeout", &self.request_timeout)
+            .field("dedupe_ttl", &self.dedupe_ttl)
+            .field("alert_dedupe", &self.alert_dedupe)
+            .field("max_field_length", &self.max_field_length)
+            .field("max_result_length", &self.max_result_length)
+            .field("summarizer", &self.summarizer)
+            .field("templates_keys", &self.templates.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+/// 手动实现 Debug：api_key / base_url 不入日志。
+impl std::fmt::Debug for Summarizer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Summarizer")
+            .field("enabled", &self.enabled)
+            .field("model", &self.model)
+            .field("max_tokens", &self.max_tokens)
+            .field("timeout", &self.timeout)
+            .field("max_context_chars", &self.max_context_chars)
+            .field("base_url", &"[redacted]")
+            .field("api_key", &"[redacted]")
+            .field("prompt", &self.prompt)
+            .finish()
+    }
+}
+
 /// config.json / settings.json 键共用的文件结构；缺失字段逐项回退默认值。
 #[derive(Default, Clone, Deserialize)]
 struct FileSettings {
@@ -135,8 +169,6 @@ struct FileSummarizer {
     max_context_chars: Option<usize>,
     #[serde(default)]
     prompt: Option<String>,
-    #[serde(default)]
-    prompt_file: Option<String>,
 }
 
 impl Settings {
@@ -185,16 +217,9 @@ impl Settings {
         s.max_tokens = sum.max_tokens.unwrap_or(s.max_tokens);
         s.timeout = Duration::from_secs(sum.timeout_secs.unwrap_or(120));
         s.max_context_chars = sum.max_context_chars.unwrap_or(s.max_context_chars);
-        // prompt 内联优先；否则读 prompt_file；都缺失保持内置默认。
+        // prompt 仅从配置内联读取；缺失时用内置默认。
         if let Some(text) = &sum.prompt {
             s.prompt = text.clone();
-        } else if let Some(path) = &sum.prompt_file {
-            match std::fs::read_to_string(path.trim()) {
-                Ok(text) => s.prompt = text,
-                Err(error) => eprintln!(
-                    "[rpi-notify] summarizer.prompt_file 读取失败，使用默认提示词：{error}"
-                ),
-            }
         }
     }
 
@@ -294,5 +319,23 @@ mod tests {
             ..s
         };
         assert_eq!(custom.effective_prompt(), "自定义");
+    }
+
+    #[test]
+    fn debug_output_never_contains_secrets() {
+        let settings = Settings {
+            webhook_url: "https://hook/SECRET-TOKEN".into(),
+            summarizer: Summarizer {
+                base_url: "https://api.example.com/v4".into(),
+                api_key: "sk-VERY-SECRET".into(),
+                ..Summarizer::default()
+            },
+            ..Settings::default()
+        };
+        let text = format!("{settings:?}");
+        assert!(!text.contains("SECRET-TOKEN"), "{text}");
+        assert!(!text.contains("VERY-SECRET"), "{text}");
+        assert!(!text.contains("example.com"), "{text}");
+        assert!(text.contains("[redacted]"));
     }
 }

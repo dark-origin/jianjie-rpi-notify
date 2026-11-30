@@ -203,7 +203,7 @@ fn summarize_card(mut queued: Queued, settings: &Settings) -> Queued {
                 summary: format!(
                     "**摘要失败**：{}（详情见宿主日志）\n---\n以下为原始 agent 信息：\n\n{}",
                     summarize_failure_reason(&reason),
-                    clip(&raw, settings.max_result_length)
+                    raw
                 ),
                 timestamp: chrono_like_now(),
             };
@@ -243,8 +243,8 @@ fn llm_summarize(raw: &str, settings: &Settings) -> Result<String, String> {
         .map_err(|error| describe_reqwest_error(&error))?;
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().unwrap_or_default();
-        return Err(format!("HTTP {status}: {}", clip(&body, 200)));
+        // 只报状态码：响应体可能回显请求内容，不进任何日志/卡片。
+        return Err(format!("HTTP {status}"));
     }
     let value: Value = response.json().map_err(|e| format!("响应解析失败：{e}"))?;
     let text = value
@@ -259,14 +259,26 @@ fn llm_summarize(raw: &str, settings: &Settings) -> Result<String, String> {
 
 /// 上下文截断：保留开头与末尾各一半，中间省略。
 fn bound_context(text: &str, limit: usize) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= limit {
+    if text.chars().count() <= limit {
         return text.to_string();
     }
     let half = limit / 2;
-    let head: String = chars[..half].iter().collect();
-    let tail: String = chars[chars.len() - half..].iter().collect();
-    format!("{head}\n……（中间省略）……\n{tail}")
+    let head_end = text
+        .char_indices()
+        .nth(half)
+        .map(|(i, _)| i)
+        .unwrap_or(text.len());
+    let tail_start = text
+        .char_indices()
+        .rev()
+        .nth(half.saturating_sub(1))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    format!(
+        "{}\n……（中间省略）……\n{}",
+        &text[..head_end],
+        &text[tail_start..]
+    )
 }
 
 /// 工作线程主循环：收卡片、去重、发 webhook。
@@ -379,16 +391,13 @@ pub(crate) fn clip(value: &str, limit: usize) -> String {
         .lines()
         .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
         .collect::<Vec<_>>()
-        .join(
-            "
-",
-        );
+        .join("\n");
     if text.chars().count() <= limit {
         return text;
     }
-    let mut text: String = text.chars().take(limit.saturating_sub(1)).collect();
-    text.push('…');
-    text
+    let mut out: String = text.chars().take(limit.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 /// 从 MessageEnd 的 `AgentMessage` JSON 里抽 assistant 文本（text 块拼接）。
@@ -505,7 +514,9 @@ static LAST_ASSISTANT: std::sync::LazyLock<Mutex<AssistantCache>> =
     std::sync::LazyLock::new(|| Mutex::new(AssistantCache::new()));
 
 /// 写入当前注册 + 会话的缓存；结算时由 take_cached_assistant 取走。
-fn cache_assistant(owner: usize, session: &str, text: String) {
+fn cache_assistant(owner: usize, session: &str, text: String, max_len: usize) {
+    // 写入前限长，避免超长 assistant 正文全文驻留内存。
+    let text = clip(&text, max_len);
     LAST_ASSISTANT
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -518,6 +529,14 @@ fn take_cached_assistant(owner: usize, session: &str) -> Option<String> {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .remove(&(owner, session.to_string()))
+}
+
+/// 宿主 shutdown 时清理指定注册的全部正文缓存，避免长期驻留内存。
+pub(crate) fn clear_cache_for_owner(owner: usize) {
+    LAST_ASSISTANT
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .retain(|(cached_owner, _), _| *cached_owner != owner);
 }
 
 rpi_plugin_sdk::event_handler! {
@@ -537,7 +556,16 @@ fn on_message_end(event, owner) {
     let session = std::env::current_dir()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|_| "未知目录".into());
-    cache_assistant(owner as usize, &session, text.clone());
+    cache_assistant(
+        owner as usize,
+        &session,
+        text.clone(),
+        registration
+            .sender
+            .as_ref()
+            .map(|s| s.settings.max_result_length)
+            .unwrap_or(8_000),
+    );
     // stopReason=error 时补发红色告警卡（独立告警去重窗口）。
     if is_error_stop(&value) {
         if let Some(sender) = &registration.sender {
@@ -610,6 +638,26 @@ mod tests {
     }
 
     #[test]
+    fn clear_cache_for_owner_removes_only_that_owner() {
+        cache_assistant(1, "C:\\a", "A".into(), 100);
+        cache_assistant(2, "C:\\a", "B".into(), 100);
+        clear_cache_for_owner(1);
+        assert_eq!(take_cached_assistant(1, "C:\\a"), None);
+        assert_eq!(take_cached_assistant(2, "C:\\a").as_deref(), Some("B"));
+    }
+
+    #[test]
+    fn cached_assistant_is_length_bounded() {
+        cache_assistant(9, "C:\\c", "x".repeat(500), 100);
+        let cached = take_cached_assistant(9, "C:\\c").expect("cached");
+        assert!(
+            cached.chars().count() <= 100,
+            "len={}",
+            cached.chars().count()
+        );
+    }
+
+    #[test]
     fn assistant_text_joins_text_blocks() {
         let value = json!({
             "kind": "assistant",
@@ -644,8 +692,8 @@ mod tests {
 
     #[test]
     fn assistant_cache_is_per_owner_and_session_and_consumed() {
-        cache_assistant(1, "C:\\a", "A 的正文".into());
-        cache_assistant(2, "C:\\a", "B 的正文".into());
+        cache_assistant(1, "C:\\a", "A 的正文".into(), 8000);
+        cache_assistant(2, "C:\\a", "B 的正文".into(), 8000);
         // 不同 owner 不串用。
         assert_eq!(
             take_cached_assistant(2, "C:\\a").as_deref(),
