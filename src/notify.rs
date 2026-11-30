@@ -1,22 +1,22 @@
-//! 事件处理、卡片组装与后台 webhook 发送。
+//! 事件处理与后台发送调度。
 //!
-//! 事件处理器只做文本抽取与入队；HTTP 请求在独立线程执行，
-//! 超时与失败只记 stderr，绝不阻塞宿主事件 fan-out。
+//! 事件处理器抽取文本、组装 [`crate::sdk::Notification`] 中立消息并入队；
+//! 渠道协议（飞书卡片等）由各渠道实现渲染，本模块不感知任何 IM 协议。
 use rpi_plugin_sdk::EventTag;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::channels;
+use crate::sdk::{clip, Notification, NotifyChannel};
 use crate::settings::Settings;
-use crate::template::{self, TemplateVariables};
 
-/// 发送队列条目：已渲染好的通知卡片。
-/// 队列条目：卡片与摘要所需上下文。
+/// 发送队列条目：中立通知消息与摘要所需上下文。
 struct Queued {
-    card: Value,
-    /// 卡片类型标签，用于日志。
+    notification: Notification,
+    /// 事件类型标签，用于日志与去重窗口选择。
     kind: &'static str,
     /// 限长后的 assistant 正文，供任务完成卡摘要用；其余卡为空。
     raw: String,
@@ -41,22 +41,23 @@ pub(crate) struct Sender {
 const QUEUE_CAPACITY: usize = 16;
 
 impl Sender {
-    /// 启动工作线程；webhook 未配置或总开关关闭时返回 None（静默降级）。
+    /// 启动工作线程；无可用渠道或总开关关闭时返回 None（静默降级）。
     pub fn start(settings: Settings) -> Option<Self> {
-        if !settings.enabled || settings.webhook_url.is_empty() {
+        if !settings.enabled || settings.channels.is_empty() {
+            return None;
+        }
+        // 渠道构建在主线程完成：全部不可用时整体降级，不启动工作线程。
+        let channels = channels::build_channels(&settings.channels);
+        if channels.is_empty() {
             return None;
         }
         let (tx, rx) = std::sync::mpsc::sync_channel::<Queued>(QUEUE_CAPACITY);
         let stop = Arc::new(Mutex::new(false));
-        let client = reqwest::blocking::Client::builder()
-            .timeout(settings.request_timeout)
-            .build()
-            .ok()?;
         let worker_settings = settings.clone();
         let worker_stop = Arc::clone(&stop);
         let join = std::thread::Builder::new()
             .name("jianjie-rpi-notify".into())
-            .spawn(move || worker(rx, client, worker_settings, worker_stop))
+            .spawn(move || worker(rx, channels, worker_settings, worker_stop))
             .ok()?;
         Some(Self {
             tx: Mutex::new(Some(tx)),
@@ -67,7 +68,7 @@ impl Sender {
     }
 
     /// 入队一张卡片；队列已关闭、已停止或满时静默丢弃（不阻塞宿主）。
-    pub fn send(&self, kind: &'static str, card: Value, stable_key: String) {
+    pub fn send(&self, kind: &'static str, notification: Notification, stable_key: String) {
         let _ = self
             .tx
             .lock()
@@ -75,7 +76,7 @@ impl Sender {
             .as_ref()
             .and_then(|tx| {
                 tx.try_send(Queued {
-                    card,
+                    notification,
                     kind,
                     raw: String::new(),
                     session: String::new(),
@@ -91,7 +92,13 @@ impl Sender {
 
     /// 入队一张带原文的任务完成卡，发送线程先做 LLM 摘要再推送。
     /// 原文入队前先限长，避免积压条目占用过多内存。
-    pub fn send_summary(&self, card: Value, raw: String, session: String, stable_key: String) {
+    pub fn send_summary(
+        &self,
+        notification: Notification,
+        raw: String,
+        session: String,
+        stable_key: String,
+    ) {
         let raw = clip(&raw, self.settings.max_result_length);
         let _ = self
             .tx
@@ -100,7 +107,7 @@ impl Sender {
             .as_ref()
             .and_then(|tx| {
                 tx.try_send(Queued {
-                    card,
+                    notification,
                     kind: "任务完成",
                     raw,
                     session,
@@ -149,9 +156,9 @@ fn summarize_failure_reason(reason: &str) -> String {
     brief.to_string()
 }
 
-/// 任务完成卡 LLM 摘要：成功替换正文；失败时卡片分区展示错误与原文，
-/// 同时写 stderr（TUI 会显示）。
-fn summarize_card(mut queued: Queued, settings: &Settings) -> Queued {
+/// 任务完成通知的 LLM 摘要：成功改写正文与标题；失败时改为错误告警消息
+/// （含失败原因与原始正文），同时写 stderr（TUI 会显示）。
+fn summarize_notification(mut queued: Queued, settings: &Settings) -> Queued {
     // 入队时已限长，这里直接取用。
     let raw = std::mem::take(&mut queued.raw);
     if raw.trim().is_empty() {
@@ -159,41 +166,18 @@ fn summarize_card(mut queued: Queued, settings: &Settings) -> Queued {
     }
     match llm_summarize(&raw, settings) {
         Ok(summary) => {
-            // 摘要成功：找到「**摘要**」元素，替换其 content；标题加·摘要后缀。
-            if let Some(elements) = queued
-                .card
-                .pointer_mut("/body/elements")
-                .and_then(Value::as_array_mut)
-            {
-                for element in elements.iter_mut() {
-                    if element.get("tag").and_then(Value::as_str) == Some("markdown")
-                        && element
-                            .get("content")
-                            .and_then(Value::as_str)
-                            .is_some_and(|text| text.starts_with("**摘要**"))
-                    {
-                        if let Some(content) = element.get_mut("content") {
-                            *content = Value::String(format!(
-                                "**摘要**\n\n{}",
-                                clip(&summary, settings.max_result_length)
-                            ));
-                        }
-                        break;
-                    }
-                }
-            }
-            if let Some(slot) = queued.card.pointer_mut("/header/title/content") {
-                *slot = Value::String(title("任务完成·摘要", &queued.session));
-            }
+            queued.notification.summary = clip(&summary, settings.max_result_length);
+            queued.notification.title = title("任务完成·摘要", &queued.session);
         }
         Err(reason) => {
-            // 摘要请求失败（含非 200）：卡片分区展示错误与原始正文两种数据；
-            // 详情仅写 stderr（TUI 可查），不进卡片。
+            // 摘要请求失败（含非 200）：转错误告警消息，正文含失败原因与原文；
+            // 详情仅写 stderr（TUI 可查）。
             eprintln!(
                 "[rpi-notify] 摘要失败（model={}）：{reason}",
                 settings.summarizer.model
             );
-            let variables = TemplateVariables {
+            queued.notification = Notification {
+                kind: "错误告警".into(),
                 title: title("任务完成·摘要失败", &queued.session),
                 status: "摘要失败".into(),
                 event: "AgentSettled".into(),
@@ -201,13 +185,17 @@ fn summarize_card(mut queued: Queued, settings: &Settings) -> Queued {
                 tool: String::new(),
                 cwd: queued.session.clone(),
                 summary: format!(
-                    "**摘要失败**：{}（详情见宿主日志）\n---\n以下为原始 agent 信息：\n\n{}",
+                    "**摘要失败**：{}（详情见宿主日志）
+---
+以下为原始 agent 信息：
+
+{}",
                     summarize_failure_reason(&reason),
                     raw
                 ),
                 timestamp: chrono_like_now(),
             };
-            queued.card = template::render_card("错误告警", &variables, settings);
+            queued.kind = "错误告警";
         }
     }
     queued
@@ -240,7 +228,7 @@ fn llm_summarize(raw: &str, settings: &Settings) -> Result<String, String> {
         .bearer_auth(&sum.api_key)
         .json(&body)
         .send()
-        .map_err(|error| describe_reqwest_error(&error))?;
+        .map_err(|error| crate::sdk::describe_reqwest_error(&error))?;
     let status = response.status();
     if !status.is_success() {
         // 只报状态码：响应体可能回显请求内容，不进任何日志/卡片。
@@ -284,11 +272,14 @@ fn bound_context(text: &str, limit: usize) -> String {
 /// 工作线程主循环：收卡片、去重、发 webhook。
 fn worker(
     rx: Receiver<Queued>,
-    client: reqwest::blocking::Client,
+    channels: Vec<Box<dyn NotifyChannel>>,
     settings: Settings,
     stop: Arc<Mutex<bool>>,
 ) {
     let dedupe = Arc::new(Mutex::new(HashMap::<String, Instant>::new()));
+    // 不用 while let：recv 成功后仍需检查 stop 标志（收到条目时可能已请求停止），
+    // while let 形式无法在收到值后再退出。
+    #[allow(clippy::while_let_loop)]
     loop {
         let queued = match rx.recv() {
             Ok(queued) => queued,
@@ -304,58 +295,25 @@ fn worker(
         };
         // 任务完成卡在发送前做 LLM 摘要（同步在 worker 线程；失败时卡片分区展示错误与原文）。
         let queued = if queued.kind == "任务完成" {
-            summarize_card(queued, &settings)
+            summarize_notification(queued, &settings)
         } else {
             queued
         };
         if is_duplicate(&dedupe, &queued.stable_key, ttl) {
             continue;
         }
-        if let Err(error) = post(&client, &settings.webhook_url, &queued.card) {
-            eprintln!(
-                "[rpi-notify] send failed ({}/{}): {error}",
-                queued.kind,
-                clip(&queued.stable_key, 60)
-            );
+        // 同一条卡片投递到全部可用渠道；单渠道失败不影响其他渠道。
+        for channel in &channels {
+            if let Err(error) = channel.deliver(&queued.notification) {
+                eprintln!(
+                    "[rpi-notify] send failed via {} ({}/{}): {error}",
+                    channel.name(),
+                    queued.kind,
+                    clip(&queued.stable_key, 60)
+                );
+            }
         }
     }
-}
-
-/// webhook POST；错误信息不含 URL（凭据在 URL 中，不进日志），
-/// 也不含远端响应正文（避免远端回显内容落日志）。
-fn post(client: &reqwest::blocking::Client, url: &str, card: &Value) -> Result<(), String> {
-    let response = client
-        .post(url)
-        .json(&envelope(card))
-        .send()
-        .map_err(|error| describe_reqwest_error(&error))?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(format!("HTTP {status}"));
-    }
-    Ok(())
-}
-
-/// 描述 reqwest 错误但剥离 URL 与请求体：webhook 凭据在 URL 中，绝不入日志。
-fn describe_reqwest_error(error: &reqwest::Error) -> String {
-    if error.is_timeout() {
-        return "请求超时".into();
-    }
-    if error.is_connect() {
-        return "连接失败".into();
-    }
-    if let Some(status) = error.status() {
-        return format!("HTTP {status}");
-    }
-    if error.is_body() || error.is_decode() {
-        return "响应解析失败".into();
-    }
-    "请求失败".into()
-}
-
-/// 群机器人信封：交互卡片固定 `msg_type: interactive`。
-pub(crate) fn envelope(card: &Value) -> Value {
-    json!({ "msg_type": "interactive", "card": card })
 }
 
 /// 稳定去重键：事件类型 + 会话 + 正文内容摘要，不含展示时间戳，
@@ -382,22 +340,6 @@ fn is_duplicate(seen: &Mutex<HashMap<String, Instant>>, key: &str, ttl: Duration
         }
     }
     false
-}
-
-/// 折叠空白并按字符上限截断（加省略号）。
-pub(crate) fn clip(value: &str, limit: usize) -> String {
-    // 保留换行结构（Markdown 分段依赖它），仅折叠行内连续空白。
-    let text: String = value
-        .lines()
-        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
-        .collect::<Vec<_>>()
-        .join("\n");
-    if text.chars().count() <= limit {
-        return text;
-    }
-    let mut out: String = text.chars().take(limit.saturating_sub(1)).collect();
-    out.push('…');
-    out
 }
 
 /// 从 MessageEnd 的 `AgentMessage` JSON 里抽 assistant 文本（text 块拼接）。
@@ -441,20 +383,18 @@ fn is_error_stop(value: &Value) -> bool {
 fn title(kind: &'static str, session: &str) -> String {
     format!("[{kind}] - {}", clip(session, 60))
 }
-
-/// 卡片骨架：schema 2.0，头部着色 + 正文元素。
-/// 卡片：渲染同目录 templates/*.jsonc；缺失时模板模块内部回退内置骨架。
-/// status/event/model/tool 对齐 OMP 版固定字段区。
-fn card(
+/// 组装中立通知消息：status/event/model/tool 对齐 OMP 版固定字段区；
+/// 渠道协议渲染由各渠道实现完成。
+fn notification(
     kind: &'static str,
     session: &str,
     summary: String,
     model: &str,
     tool: &str,
     status: &str,
-    settings: &Settings,
-) -> Value {
-    let variables = TemplateVariables {
+) -> Notification {
+    Notification {
+        kind: kind.into(),
         title: title(kind, session),
         status: status.into(),
         event: kind.into(),
@@ -463,8 +403,7 @@ fn card(
         cwd: session.into(),
         summary,
         timestamp: chrono_like_now(),
-    };
-    template::render_card(kind, &variables, settings)
+    }
 }
 
 /// 本地时间字符串（jiff 取系统本地时区，失败回退 UTC）。
@@ -493,17 +432,16 @@ fn on_agent_settled(event, owner) {
     // 缓存键含 owner 与会话：跨注册/跨会话不串用；取后即消费。
     let summary = take_cached_assistant(owner as usize, &session)
         .unwrap_or_else(|| "任务已完成（无可用正文摘要）".into());
-    let card = card(
+    let notification = notification(
         "任务完成",
         &session,
         clip(&summary, sender.settings.max_result_length),
         "",
         "",
         "已完成",
-        &sender.settings,
     );
     let key = stable_dedupe_key("任务完成", &session, &summary);
-    sender.send_summary(card, summary, session, key);
+    sender.send_summary(notification, summary, session, key);
     0
 }
 }
@@ -577,14 +515,13 @@ fn on_message_end(event, owner) {
             let key = stable_dedupe_key("错误告警", &session, &format!("{stop}|{text}"));
             sender.send(
                 "错误告警",
-                card(
+                notification(
                     "错误告警",
                     &session,
                     clip(&format!("停止原因：{stop}\n\n{text}"), sender.settings.max_result_length),
                     "",
                     "",
                     "异常终止",
-                    &sender.settings,
                 ),
                 key,
             );
@@ -605,6 +542,8 @@ pub(crate) fn registrations() -> Vec<(EventTag, rpi_plugin_sdk::EventHandlerFn)>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sdk::describe_reqwest_error;
+    use serde_json::json;
 
     #[test]
     fn clip_folds_whitespace_and_truncates() {

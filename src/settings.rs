@@ -12,7 +12,9 @@ use std::time::Duration;
 pub(crate) struct Settings {
     /// 总开关；false 时所有通知静默。
     pub enabled: bool,
-    /// 群机器人 webhook 地址；空串表示未配置，直接跳过发送。
+    /// 通知渠道列表（settings.json `channels` 键）；空时回退旧 webhook_url 单飞书渠道。
+    pub channels: Vec<crate::channel_config::ChannelConfig>,
+    /// 旧版兼容：群机器人 webhook 地址；`channels` 缺失时作为唯一飞书渠道。
     pub webhook_url: String,
     /// webhook 请求超时。
     pub request_timeout: Duration,
@@ -92,6 +94,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             enabled: true,
+            channels: Vec::new(),
             webhook_url: String::new(),
             request_timeout: Duration::from_secs(30),
             dedupe_ttl: Duration::from_secs(10),
@@ -104,12 +107,25 @@ impl Default for Settings {
     }
 }
 
+/// 已加载模板覆盖的全局快照：渠道渲染时读取（Settings 本体不随 sender 克隆到渠道）。
+static LAST_TEMPLATES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(Default::default()));
+
 /// 敏感字段的安全 Debug 输出：webhook_url / api_key / base_url 不入日志。
 impl std::fmt::Debug for Settings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Settings")
             .field("enabled", &self.enabled)
             .field("webhook_url", &"[redacted]")
+            .field(
+                "channels",
+                &self
+                    .channels
+                    .iter()
+                    .map(|c| (c.kind.as_str(), c.enabled))
+                    .collect::<Vec<_>>(),
+            )
             .field("request_timeout", &self.request_timeout)
             .field("dedupe_ttl", &self.dedupe_ttl)
             .field("alert_dedupe", &self.alert_dedupe)
@@ -159,6 +175,23 @@ struct FileSettings {
     summarizer: Option<FileSummarizer>,
     #[serde(default)]
     templates: Option<std::collections::BTreeMap<String, String>>,
+    /// 通知渠道列表；未提供时回退旧 webhook_url 单飞书渠道。
+    #[serde(default)]
+    channels: Option<Vec<FileChannel>>,
+}
+
+/// 单个通知渠道的文件配置形态。
+#[derive(Default, Clone, Deserialize)]
+struct FileChannel {
+    /// 渠道类型：feishu（当前唯一）；其他值构建时告警并跳过。
+    #[serde(default)]
+    kind: Option<String>,
+    /// 渠道开关；默认启用。
+    #[serde(default)]
+    enabled: Option<bool>,
+    /// 渠道连接凭据（webhook URL）。
+    #[serde(default)]
+    webhook_url: Option<String>,
 }
 
 #[derive(Default, Clone, Deserialize)]
@@ -192,6 +225,7 @@ impl Settings {
             settings.apply_file(&file);
         }
         settings.resolve_summarizer_credentials();
+        *LAST_TEMPLATES.lock().unwrap_or_else(|p| p.into_inner()) = settings.templates.clone();
         settings
     }
 
@@ -218,9 +252,31 @@ impl Settings {
         self.alert_dedupe = Self::positive_secs(file.alert_dedupe_secs, 600);
         self.max_field_length = file.max_field_length.unwrap_or(self.max_field_length);
         self.max_result_length = file.max_result_length.unwrap_or(self.max_result_length);
+        // 渠道列表：显式 channels 优先；缺失时回退旧 webhook_url 单飞书渠道。
+        if let Some(file_channels) = &file.channels {
+            self.channels = file_channels
+                .iter()
+                .map(|c| crate::channel_config::ChannelConfig {
+                    kind: c.kind.clone().unwrap_or_else(|| "feishu".into()),
+                    enabled: c.enabled.unwrap_or(true),
+                    webhook_url: c
+                        .webhook_url
+                        .clone()
+                        .map(|url| url.trim().to_string())
+                        .unwrap_or_default(),
+                })
+                .collect();
+        } else {
+            // 旧配置形态：webhook_url 直接作为唯一飞书渠道。
+            self.channels = vec![crate::channel_config::ChannelConfig {
+                kind: "feishu".into(),
+                enabled: true,
+                webhook_url: self.webhook_url.clone(),
+            }];
+        }
         if let Some(templates) = &file.templates {
             // 键名须精确匹配事件类型（任务完成/错误告警/人工介入）；拼错的键静默不生效，提示定位。
-            const KNOWN: [&str; 3] = ["任务完成", "错误告警", "人工介入"];
+            const KNOWN: [&str; 3] = crate::channels::KNOWN_TEMPLATE_KINDS;
             for key in templates.keys() {
                 if !KNOWN.contains(&key.as_str()) {
                     eprintln!(
@@ -265,6 +321,16 @@ impl Settings {
         let path = config_path()?;
         let source = std::fs::read_to_string(path).ok()?;
         serde_json::from_str(&source).ok()
+    }
+
+    /// 渠道渲染时读取事件类型对应的模板覆盖文本；缺失返回 None。
+    /// 模板内容是渠道协议格式（如飞书卡片 JSONC），由渠道自行解析。
+    pub fn channel_templates(kind: &str) -> Option<String> {
+        LAST_TEMPLATES
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(kind)
+            .cloned()
     }
 
     /// 读取全局 settings.json 的 `rpiNotify` 键（官方统一配置方式）。

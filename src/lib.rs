@@ -4,10 +4,12 @@
 //! 后由后台线程通过 webhook 发送。处理器只入队，不阻塞宿主 fan-out。
 #![forbid(unsafe_code)]
 
+mod channel_config;
+mod channels;
 mod lifecycle;
 mod notify;
+mod sdk;
 mod settings;
-mod template;
 
 use rpi_plugin_sdk::PluginApi;
 
@@ -92,18 +94,4 @@ extern "C" fn finish_shutdown(owner: *mut std::ffi::c_void) -> i32 {
     // 清理该注册的 assistant 正文缓存，避免跨注册驻留内存。
     notify::clear_cache_for_owner(owner as usize);
     0
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn interactive_card_envelope_uses_msg_type() {
-        let card = json!({"schema": "2.0"});
-        let body = notify::envelope(&card).to_string();
-        assert!(body.contains("\"msg_type\":\"interactive\""));
-        assert!(body.contains("\"card\""));
-    }
 }

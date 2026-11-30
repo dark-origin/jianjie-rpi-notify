@@ -1,23 +1,76 @@
-//! 卡片模板：同目录 `templates/*.jsonc`，`{{变量}}` 占位渲染。
+//! 飞书群机器人渠道：模板渲染（卡片 schema 2.0）+ 交互卡片信封 + webhook 投递。
 //!
-//! 模板缺失或解析失败时回退内置默认骨架，发送链路不受影响。
+//! 全部飞书协议细节集中在本文件：卡片模板（JSONC）、`{{变量}}` 渲染、
+//! `msg_type: interactive` 信封。其他渠道不引用本文件内容。
+
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
 
-/// 模板变量集：与 OMP 版字段命名对齐。
-pub(crate) struct TemplateVariables {
-    pub title: String,
-    pub status: String,
-    pub event: String,
-    pub model: String,
-    pub tool: String,
-    pub cwd: String,
-    pub summary: String,
-    pub timestamp: String,
+use super::NotifyChannel;
+use crate::sdk::{describe_reqwest_error, Notification};
+
+/// 渠道级模板覆盖键（settings.json `templates`，键名为事件类型）。
+pub(crate) const KNOWN_TEMPLATE_KINDS: [&str; 3] = ["任务完成", "错误告警", "人工介入"];
+
+/// 飞书群机器人渠道：交互卡片固定 `msg_type: interactive` 信封，
+/// POST 到自定义机器人 webhook。
+pub(crate) struct FeishuChannel {
+    client: reqwest::blocking::Client,
+    webhook_url: String,
 }
 
+impl FeishuChannel {
+    /// webhook 为空或客户端构建失败时返回 None（该渠道静默不可用）。
+    pub fn new(webhook_url: &str) -> Option<Self> {
+        if webhook_url.trim().is_empty() {
+            return None;
+        }
+        let client = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .ok()?;
+        Some(Self {
+            client,
+            webhook_url: webhook_url.to_string(),
+        })
+    }
+}
+
+impl NotifyChannel for FeishuChannel {
+    fn name(&self) -> &str {
+        "feishu"
+    }
+
+    /// 把中立通知渲染为飞书交互卡片后 POST 到群机器人 webhook。
+    fn deliver(&self, notification: &Notification) -> Result<(), String> {
+        let card = render_card(notification);
+        let response = self
+            .client
+            .post(&self.webhook_url)
+            .json(&envelope(&card))
+            .send()
+            .map_err(|error| describe_reqwest_error(&error))?;
+        let status = response.status();
+        if !status.is_success() {
+            // 只报状态码：响应体可能回显请求内容，不进任何日志/卡片。
+            return Err(format!("HTTP {status}"));
+        }
+        Ok(())
+    }
+}
+
+/// 群机器人信封：交互卡片固定 `msg_type: interactive`。
+pub(crate) fn envelope(card: &Value) -> Value {
+    json!({ "msg_type": "interactive", "card": card })
+}
+
+// ---------------------------------------------------------------------------
+// 卡片模板：同目录 templates/*.jsonc，`{{变量}}` 占位渲染。
+// 模板缺失或解析失败时回退内置默认骨架，发送链路不受影响。
+// ---------------------------------------------------------------------------
+
 /// 按事件类型取模板文件名。
-pub(crate) fn template_file(kind: &str) -> &'static str {
+fn template_file(kind: &str) -> &'static str {
     match kind {
         "任务完成" => "task-completed.jsonc",
         "错误告警" => "error-alert.jsonc",
@@ -28,7 +81,7 @@ pub(crate) fn template_file(kind: &str) -> &'static str {
 
 /// 内置默认卡片模板（与 OMP 版结构一致）；settings.json 的 `templates` 键可覆盖。
 /// 变量：{{title}} {{status}} {{event}} {{model}} {{tool}} {{cwd}} {{summary}} {{timestamp}}。
-pub(crate) const DEFAULT_TEMPLATE_TASK_COMPLETED: &str = r#"{
+const DEFAULT_TEMPLATE_TASK_COMPLETED: &str = r#"{
   "schema": "2.0",
   "header": {
     "template": "green",
@@ -46,7 +99,7 @@ pub(crate) const DEFAULT_TEMPLATE_TASK_COMPLETED: &str = r#"{
   }
 }"#;
 
-pub(crate) const DEFAULT_TEMPLATE_ERROR_ALERT: &str = r#"{
+const DEFAULT_TEMPLATE_ERROR_ALERT: &str = r#"{
   "schema": "2.0",
   "header": {
     "template": "red",
@@ -64,7 +117,7 @@ pub(crate) const DEFAULT_TEMPLATE_ERROR_ALERT: &str = r#"{
   }
 }"#;
 
-pub(crate) const DEFAULT_TEMPLATE_HUMAN_INPUT: &str = r#"{
+const DEFAULT_TEMPLATE_HUMAN_INPUT: &str = r#"{
   "schema": "2.0",
   "header": {
     "template": "orange",
@@ -83,7 +136,7 @@ pub(crate) const DEFAULT_TEMPLATE_HUMAN_INPUT: &str = r#"{
 }"#;
 
 /// 按类型取内置默认模板 JSON。
-pub(crate) fn default_template(kind: &str) -> &'static str {
+fn default_template(kind: &str) -> &'static str {
     match kind {
         "错误告警" => DEFAULT_TEMPLATE_ERROR_ALERT,
         "人工介入" => DEFAULT_TEMPLATE_HUMAN_INPUT,
@@ -93,20 +146,14 @@ pub(crate) fn default_template(kind: &str) -> &'static str {
 
 /// 加载并渲染模板：优先 settings.json `templates` 覆盖，其次 templates/*.jsonc 文件，
 /// 最后内置常量；任何解析失败回退内置。
-pub(crate) fn render_card(
-    kind: &str,
-    variables: &TemplateVariables,
-    settings: &crate::settings::Settings,
-) -> Value {
-    let source = settings
-        .templates
-        .get(kind)
-        .cloned()
+fn render_card(notification: &Notification) -> Value {
+    let kind = notification.kind.as_str();
+    let source = crate::settings::Settings::channel_templates(kind)
         .or_else(|| load_template(kind))
         .unwrap_or_else(|| default_template(kind).to_string());
     match serde_json::from_str::<Value>(&strip_jsonc_comments(&source)) {
-        Ok(template) => render_value(&template, &variables_map(variables)),
-        Err(_) => fallback_card(kind, variables),
+        Ok(template) => render_value(&template, &variables_map(notification)),
+        Err(_) => fallback_card(notification),
     }
 }
 
@@ -169,17 +216,17 @@ fn strip_jsonc_comments(source: &str) -> String {
     output
 }
 
-/// 变量集 → 占位符查找表。
-fn variables_map(variables: &TemplateVariables) -> Map<String, Value> {
+/// 通知 → 占位符查找表。
+fn variables_map(notification: &Notification) -> Map<String, Value> {
     let mut map = Map::new();
-    map.insert("title".into(), json!(variables.title));
-    map.insert("status".into(), json!(variables.status));
-    map.insert("event".into(), json!(variables.event));
-    map.insert("model".into(), json!(variables.model));
-    map.insert("tool".into(), json!(variables.tool));
-    map.insert("cwd".into(), json!(variables.cwd));
-    map.insert("summary".into(), json!(variables.summary));
-    map.insert("timestamp".into(), json!(variables.timestamp));
+    map.insert("title".into(), json!(notification.title));
+    map.insert("status".into(), json!(notification.status));
+    map.insert("event".into(), json!(notification.event));
+    map.insert("model".into(), json!(notification.model));
+    map.insert("tool".into(), json!(notification.tool));
+    map.insert("cwd".into(), json!(notification.cwd));
+    map.insert("summary".into(), json!(notification.summary));
+    map.insert("timestamp".into(), json!(notification.timestamp));
     map
 }
 
@@ -229,8 +276,8 @@ fn replace_placeholders(text: &str, variables: &Map<String, Value>) -> String {
 }
 
 /// 模板缺失时的内置骨架（与 OMP 降级形态一致）。
-fn fallback_card(kind: &str, variables: &TemplateVariables) -> Value {
-    let color = match kind {
+fn fallback_card(notification: &Notification) -> Value {
+    let color = match notification.kind.as_str() {
         "错误告警" => "red",
         "人工介入" => "orange",
         _ => "green",
@@ -239,16 +286,16 @@ fn fallback_card(kind: &str, variables: &TemplateVariables) -> Value {
         "schema": "2.0",
         "header": {
             "template": color,
-            "title": { "tag": "plain_text", "content": variables.title }
+            "title": { "tag": "plain_text", "content": notification.title }
         },
         "body": {
             "elements": [
-                { "tag": "markdown", "content": format!("**工作目录** {}", variables.cwd) },
+                { "tag": "markdown", "content": format!("**工作目录** {}", notification.cwd) },
                 { "tag": "hr" },
-                { "tag": "markdown", "content": format!("**摘要**\n\n{}", variables.summary) },
+                { "tag": "markdown", "content": format!("**摘要**\n\n{}", notification.summary) },
                 { "tag": "div", "text": {
                     "tag": "lark_md",
-                    "content": format!("<font color=grey>rpi 通知 · {}</font>", variables.timestamp)
+                    "content": format!("<font color=grey>rpi 通知 · {}</font>", notification.timestamp)
                 } }
             ]
         }
@@ -258,6 +305,20 @@ fn fallback_card(kind: &str, variables: &TemplateVariables) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample(kind: &str) -> Notification {
+        Notification {
+            kind: kind.into(),
+            title: format!("[{kind}] - C:\\dir"),
+            status: "已完成".into(),
+            event: kind.into(),
+            model: String::new(),
+            tool: String::new(),
+            cwd: r"C:\demo\workspace".into(),
+            summary: "**任务概述**\n内容一段".into(),
+            timestamp: "2026-11-29 14:47:53".into(),
+        }
+    }
 
     #[test]
     fn placeholders_replace_known_keys_and_blank_unknown() {
@@ -277,23 +338,13 @@ mod tests {
 
     #[test]
     fn fallback_card_uses_color_by_kind() {
-        let variables = TemplateVariables {
-            title: "t".into(),
-            status: "s".into(),
-            event: "e".into(),
-            model: "m".into(),
-            tool: String::new(),
-            cwd: "c".into(),
-            summary: "x".into(),
-            timestamp: "ts".into(),
-        };
-        let card = fallback_card("错误告警", &variables);
+        let card = fallback_card(&sample("错误告警"));
         assert_eq!(card.pointer("/header/template"), Some(&json!("red")));
     }
 
     #[test]
     fn template_files_parse_as_jsonc() {
-        for kind in ["任务完成", "错误告警", "人工介入"] {
+        for kind in KNOWN_TEMPLATE_KINDS {
             let Some(path) = template_path(kind) else {
                 // 测试环境无 templates 目录时跳过（DLL 旁才会存在）。
                 continue;
@@ -304,27 +355,27 @@ mod tests {
             assert_eq!(value.get("schema"), Some(&json!("2.0")));
         }
     }
-}
-
-#[cfg(test)]
-mod dump_tests {
-    use super::*;
 
     #[test]
-    fn dump_rendered_task_completed() {
-        let variables = TemplateVariables {
-            title: r"[任务完成·摘要] - C:\dir".into(),
-            status: "已完成".into(),
-            event: "任务完成".into(),
-            model: String::new(),
-            tool: String::new(),
-            cwd: r"C:\demo\workspace".into(),
-            summary: "**任务概述**\n内容一段\n\n**主要工作**\n内容二段".into(),
-            timestamp: "2026-11-29 14:47:53".into(),
-        };
-        let settings = crate::settings::Settings::default();
-        let card = render_card("任务完成", &variables, &settings);
-        let body = serde_json::json!({ "msg_type": "interactive", "card": card });
-        println!("DUMP{}", body);
+    fn envelope_uses_msg_type() {
+        let body = serde_json::to_string(&envelope(&json!({"schema": "2.0"}))).unwrap();
+        assert!(body.contains("\"msg_type\":\"interactive\""));
+        assert!(body.contains("\"card\""));
+    }
+
+    #[test]
+    fn feishu_channel_requires_webhook() {
+        assert!(FeishuChannel::new("").is_none());
+        assert!(FeishuChannel::new("   ").is_none());
+    }
+
+    #[test]
+    fn render_card_replaces_variables() {
+        let card = render_card(&sample("任务完成"));
+        let title = card
+            .pointer("/header/title/content")
+            .and_then(Value::as_str);
+        assert_eq!(title, Some("[任务完成] - C:\\dir"));
+        assert!(card.pointer("/body/elements").is_some());
     }
 }
