@@ -1,6 +1,6 @@
-//! 配置加载：环境变量优先，其次插件目录旁的 config.json。
+//! 配置加载：全局 settings.json 的 rpiNotify 键优先，其次插件目录旁的 config.json。
 //!
-//! webhook URL 属机密，只存于配置文件或环境变量，不写日志。
+//! webhook URL 属机密，只存于配置文件，不写日志、不读环境变量。
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -11,7 +11,7 @@ use std::time::Duration;
 pub(crate) struct Settings {
     /// 总开关；false 时所有通知静默。
     pub enabled: bool,
-    /// 飞书群机器人 webhook 地址；空串表示未配置，直接跳过发送。
+    /// 群机器人 webhook 地址；空串表示未配置，直接跳过发送。
     pub webhook_url: String,
     /// webhook 请求超时。
     pub request_timeout: Duration,
@@ -51,7 +51,7 @@ pub(crate) struct Summarizer {
 }
 
 /// 内置默认摘要提示词（对齐 OMP 版：固定四段结构；用加粗而非 ## 标题，
-/// 因飞书卡片 2.0 markdown 组件不支持 # 级标题）。
+/// 因 IM 卡片 2.0 markdown 组件不支持 # 级标题）。
 pub(crate) const DEFAULT_SUMMARY_PROMPT: &str = "你是开发会话的总结助手。根据给定的执行记录，输出四段摘要，每段以加粗小节名开头：\n**任务概述**\n**主要工作**\n**结果与产出**\n**注意事项**\n只输出这四段，不要寒暄，不要复述执行记录。";
 
 impl Default for Summarizer {
@@ -140,24 +140,18 @@ struct FileSummarizer {
 }
 
 impl Settings {
-    /// 配置来源优先级（高→低）：环境变量 webhook > settings.json 键 > DLL 旁 config.json > 默认值。
-    /// settings.json 键 `rpiFeishuNotify` 是 rpi 官方统一配置方式；config.json 保留兼容。
+    /// 配置来源优先级（高→低）：settings.json 键 > DLL 旁 config.json > 默认值。
+    /// settings.json 键 `rpiNotify` 是 rpi 官方统一配置方式；config.json 保留兼容。
+    /// 不读环境变量，避免凭据经由进程环境泄露。
     pub fn load() -> Self {
         let mut settings = Self::default();
         // 1) DLL 旁 config.json（兼容旧部署形态）。
         if let Some(file) = Self::read_file() {
             settings.apply_file(&file);
         }
-        // 2) 全局 settings.json 的 rpiFeishuNotify 键（官方统一配置方式，覆盖前者）。
+        // 2) 全局 settings.json 的 rpiNotify 键（官方统一配置方式，覆盖前者）。
         if let Some(file) = Self::read_settings_key() {
             settings.apply_file(&file);
-        }
-        // 3) 环境变量最高优先。
-        if let Ok(url) = std::env::var("RPI_FEISHU_WEBHOOK_URL") {
-            let url = url.trim().to_string();
-            if !url.is_empty() {
-                settings.webhook_url = url;
-            }
         }
         settings.resolve_summarizer_credentials();
         settings
@@ -198,7 +192,7 @@ impl Settings {
             match std::fs::read_to_string(path.trim()) {
                 Ok(text) => s.prompt = text,
                 Err(error) => eprintln!(
-                    "[feishu-notify] summarizer.prompt_file 读取失败，使用默认提示词：{error}"
+                    "[rpi-notify] summarizer.prompt_file 读取失败，使用默认提示词：{error}"
                 ),
             }
         }
@@ -222,13 +216,13 @@ impl Settings {
         serde_json::from_str(&source).ok()
     }
 
-    /// 读取全局 settings.json 的 `rpiFeishuNotify` 键（官方统一配置方式）。
+    /// 读取全局 settings.json 的 `rpiNotify` 键（官方统一配置方式）。
     fn read_settings_key() -> Option<FileSettings> {
         let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
         let path = std::path::Path::new(&home).join(".rpi/agent/settings.json");
         let source = std::fs::read_to_string(path).ok()?;
         let value: Value = serde_json::from_str(&source).ok()?;
-        let section = value.get("rpiFeishuNotify")?;
+        let section = value.get("rpiNotify")?;
         serde_json::from_value(section.clone()).ok()
     }
 }
@@ -265,13 +259,13 @@ fn lookup_model_credentials(model_id: &str) -> Option<(String, String)> {
 fn config_path() -> Option<PathBuf> {
     let mut path = std::env::current_exe().ok()?;
     // 安装形态下动态库与宿主同目录；配置文件允许放在该目录旁。
-    path.set_file_name("feishu-notify-config.json");
+    path.set_file_name("rpi-notify-config.json");
     if path.exists() {
         return Some(path);
     }
     // 回退：宿主可执行文件目录上一级的 config.json（rpi install 的扩展目录形态）。
     path.pop();
-    path.set_file_name("feishu-notify-config.json");
+    path.set_file_name("rpi-notify-config.json");
     path.exists().then_some(path)
 }
 

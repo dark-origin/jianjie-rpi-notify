@@ -1,14 +1,14 @@
 [package]
-name = "jianjie-feishu-notify"
+name = "jianjie-rpi-notify"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
-description = "Feishu group-bot notifications for rpi run events"
+description = "Notification cards for rpi run events"
 readme = "README.md"
 
 [lib]
-name = "jianjie_feishu_notify"
+name = "jianjie_rpi_notify"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]

@@ -41,7 +41,7 @@ pub(crate) const DEFAULT_TEMPLATE_TASK_COMPLETED: &str = r#"{
       { "tag": "markdown", "content": "**工作目录** {{cwd}}" },
       { "tag": "hr" },
       { "tag": "markdown", "content": "**摘要**\n\n{{summary}}" },
-      { "tag": "div", "text": { "tag": "lark_md", "content": "<font color=grey>rpi 飞书通知 · {{timestamp}}</font>" } }
+      { "tag": "div", "text": { "tag": "lark_md", "content": "<font color=grey>rpi 通知 · {{timestamp}}</font>" } }
     ]
   }
 }"#;
@@ -59,7 +59,7 @@ pub(crate) const DEFAULT_TEMPLATE_ERROR_ALERT: &str = r#"{
       { "tag": "markdown", "content": "**工作目录** {{cwd}}" },
       { "tag": "hr" },
       { "tag": "markdown", "content": "{{summary}}" },
-      { "tag": "div", "text": { "tag": "lark_md", "content": "<font color=grey>rpi 飞书通知 · {{timestamp}}</font>" } }
+      { "tag": "div", "text": { "tag": "lark_md", "content": "<font color=grey>rpi 通知 · {{timestamp}}</font>" } }
     ]
   }
 }"#;
@@ -77,7 +77,7 @@ pub(crate) const DEFAULT_TEMPLATE_HUMAN_INPUT: &str = r#"{
       { "tag": "markdown", "content": "**工作目录** {{cwd}}" },
       { "tag": "hr" },
       { "tag": "markdown", "content": "**问题摘要**\n\n{{summary}}" },
-      { "tag": "div", "text": { "tag": "lark_md", "content": "<font color=grey>rpi 飞书通知 · {{timestamp}}</font>" } }
+      { "tag": "div", "text": { "tag": "lark_md", "content": "<font color=grey>rpi 通知 · {{timestamp}}</font>" } }
     ]
   }
 }"#;
@@ -187,7 +187,12 @@ fn variables_map(variables: &TemplateVariables) -> Map<String, Value> {
 fn render_value(value: &Value, variables: &Map<String, Value>) -> Value {
     match value {
         Value::String(text) => Value::String(replace_placeholders(text, variables)),
-        Value::Array(items) => Value::Array(items.iter().map(|item| render_value(item, variables)).collect()),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| render_value(item, variables))
+                .collect(),
+        ),
         Value::Object(entries) => Value::Object(
             entries
                 .iter()
@@ -243,7 +248,7 @@ fn fallback_card(kind: &str, variables: &TemplateVariables) -> Value {
                 { "tag": "markdown", "content": format!("**摘要**\n\n{}", variables.summary) },
                 { "tag": "div", "text": {
                     "tag": "lark_md",
-                    "content": format!("<font color=grey>rpi 飞书通知 · {}</font>", variables.timestamp)
+                    "content": format!("<font color=grey>rpi 通知 · {}</font>", variables.timestamp)
                 } }
             ]
         }

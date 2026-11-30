@@ -1,6 +1,7 @@
-# jianjie-feishu-notify
+# jianjie-rpi-notify
 
-飞书群机器人通知扩展（Rust cdylib）。订阅 rpi 运行事件并推送飞书交互卡片：
+通知扩展（Rust cdylib）。订阅 rpi 运行事件，向群机器人 webhook 推送 IM 交互卡片
+（当前内置飞书渠道，后续可扩展其他通知渠道）：
 
 | 事件 | 触发 | 卡片 |
 | --- | --- | --- |
@@ -10,13 +11,13 @@
 ## 构建
 
 ```sh
-cargo build -p jianjie-feishu-notify --release
-# 产物：target/release/jianjie_feishu_notify.dll
+cargo build --release
+# 产物：target/release/jianjie_rpi_notify.dll
 ```
 
 ## 配置
 
-动态库同目录的 `feishu-notify-config.json`（缺失时全部走默认值）：
+动态库同目录的 `rpi-notify-config.json`（缺失时全部走默认值）：
 
 ```json
 {
@@ -30,7 +31,7 @@ cargo build -p jianjie-feishu-notify --release
 }
 ```
 
-环境变量 `RPI_FEISHU_WEBHOOK_URL` 优先于配置文件（用于隔离验证）。webhook URL 属机密，勿提交仓库。
+webhook URL 属机密，勿提交仓库；仅通过配置文件提供，不读环境变量。
 
 webhook 未配置或 `enabled: false` 时扩展静默降级：注册照常完成，不发送任何请求。
 
@@ -39,12 +40,13 @@ webhook 未配置或 `enabled: false` 时扩展静默降级：注册照常完成
 - 事件处理器只入队，HTTP 发送在独立线程执行；失败仅写 stderr，不阻塞宿主。
 - 卡片摘要经脱敏处理：`api_key` / `token` / `password` / `secret` / `authorization` 等键值替换为 `[redacted]`。
 - 相同卡片在 `dedupe_ttl_secs` 窗口内不重复推送。
+
 ## LLM 摘要（默认关闭，需显式启用）
 
 任务完成卡的摘要通过 OpenAI 兼容接口调用模型生成，属**数据外发行为**，默认关闭。
 
-配置位置：`~/.rpi/agent/settings.json` 的 `rpiFeishuNotify.summarizer` 键，或插件同目录
-`feishu-notify-config.json` 的 `summarizer` 键：
+配置位置：`~/.rpi/agent/settings.json` 的 `rpiNotify.summarizer` 键，或插件同目录
+`rpi-notify-config.json` 的 `summarizer` 键：
 
 ```json
 {

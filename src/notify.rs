@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use crate::settings::Settings;
 use crate::template::{self, TemplateVariables};
 
-/// 发送队列条目：已渲染好的飞书卡片。
+/// 发送队列条目：已渲染好的通知卡片。
 /// 队列条目：卡片与摘要所需上下文。
 struct Queued {
     card: Value,
@@ -55,7 +55,7 @@ impl Sender {
         let worker_settings = settings.clone();
         let worker_stop = Arc::clone(&stop);
         let join = std::thread::Builder::new()
-            .name("jianjie-feishu-notify".into())
+            .name("jianjie-rpi-notify".into())
             .spawn(move || worker(rx, client, worker_settings, worker_stop))
             .ok()?;
         Some(Self {
@@ -84,7 +84,7 @@ impl Sender {
                 .err()
                 .filter(|error| !matches!(error, std::sync::mpsc::TrySendError::Disconnected(_)))
                 .map(|_| {
-                    eprintln!("[feishu-notify] queue full, dropped card ({kind})");
+                    eprintln!("[rpi-notify] queue full, dropped card ({kind})");
                 })
             });
     }
@@ -109,7 +109,7 @@ impl Sender {
                 .err()
                 .filter(|error| !matches!(error, std::sync::mpsc::TrySendError::Disconnected(_)))
                 .map(|_| {
-                    eprintln!("[feishu-notify] queue full, dropped card (任务完成)");
+                    eprintln!("[rpi-notify] queue full, dropped card (任务完成)");
                 })
             });
     }
@@ -169,7 +169,7 @@ fn summarize_card(mut queued: Queued, settings: &Settings) -> Queued {
         }
         Err(reason) => {
             eprintln!(
-                "[feishu-notify] 摘要失败（model={}）：{reason}",
+                "[rpi-notify] 摘要失败（model={}）：{reason}",
                 settings.summarizer.model
             );
             // 失败：换用错误模板重建卡片（红色头部 + 字段区），摘要区展示错误与原文分区。
@@ -281,7 +281,7 @@ fn worker(
         }
         if let Err(error) = post(&client, &settings.webhook_url, &queued.card) {
             eprintln!(
-                "[feishu-notify] send failed ({}/{}): {error}",
+                "[rpi-notify] send failed ({}/{}): {error}",
                 queued.kind,
                 clip(&queued.stable_key, 60)
             );
@@ -321,7 +321,7 @@ fn describe_reqwest_error(error: &reqwest::Error) -> String {
     "请求失败".into()
 }
 
-/// 飞书机器人信封：交互卡片固定 `msg_type: interactive`。
+/// 群机器人信封：交互卡片固定 `msg_type: interactive`。
 pub(crate) fn envelope(card: &Value) -> Value {
     json!({ "msg_type": "interactive", "card": card })
 }

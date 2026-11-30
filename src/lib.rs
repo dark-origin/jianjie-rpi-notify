@@ -1,6 +1,6 @@
-//! 飞书群机器人通知扩展。
+//! 通知扩展（群机器人 webhook）。。
 //!
-//! 订阅 rpi 的任务完成、错误、工具审批与 UI 提问事件，组装飞书交互卡片
+//! 订阅 rpi 的任务完成、错误、工具审批与 UI 提问事件，组装即时消息交互卡片
 //! 后由后台线程通过 webhook 发送。处理器只入队，不阻塞宿主 fan-out。
 #![forbid(unsafe_code)]
 
@@ -97,7 +97,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn feishu_card_envelope_uses_interactive_msg_type() {
+    fn interactive_card_envelope_uses_msg_type() {
         let card = json!({"schema": "2.0"});
         let body = notify::envelope(&card).to_string();
         assert!(body.contains("\"msg_type\":\"interactive\""));
