@@ -318,7 +318,7 @@ mod dump_tests {
             event: "任务完成".into(),
             model: String::new(),
             tool: String::new(),
-            cwd: r"C:\Users\n0tf0\.rpi\rpi-extension-local".into(),
+            cwd: r"C:\demo\workspace".into(),
             summary: "**任务概述**\n内容一段\n\n**主要工作**\n内容二段".into(),
             timestamp: "2026-11-29 14:47:53".into(),
         };

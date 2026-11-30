@@ -1,0 +1,121 @@
+name: Release assets
+on:
+  push:
+    tags:
+      - "jianjie-rpi-notify-v*"
+permissions:
+  contents: write
+env:
+  PACKAGE: jianjie-rpi-notify
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            library: jianjie_rpi_notify.dll
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            library: libjianjie_rpi_notify.dylib
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Stage archive
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#jianjie-rpi-notify-v}"
+          ASSET="${PACKAGE}-${VERSION}-${{ matrix.target }}.zip"
+          STAGE="$(mktemp -d)"
+          cp "target/${{ matrix.target }}/release/${{ matrix.library }}" "$STAGE/"
+          cp rpi-package.json "$STAGE/" 2>/dev/null || true
+          cp README.md LICENSE "$STAGE/"
+          cd "$STAGE" && zip -q "$OLDPWD/$ASSET" *
+          echo "ASSET=$ASSET" >> "$GITHUB_ENV"
+          echo "STAGE=$STAGE" >> "$GITHUB_ENV"
+      - name: Hashes
+        shell: bash
+        run: |
+          echo "ZIP_SHA=$(sha256sum "$ASSET" | cut -d' ' -f1)" >> "$GITHUB_ENV"
+          echo "ZIP_SIZE=$(wc -c < "$ASSET")" >> "$GITHUB_ENV"
+          echo "LIB_SHA=$(sha256sum "$STAGE/${{ matrix.library }}" | cut -d' ' -f1)" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: asset-${{ matrix.target }}
+          path: ${{ env.ASSET }}
+          if-no-files-found: error
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Generate manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#jianjie-rpi-notify-v}"
+          COMMIT="$(git rev-parse "$GITHUB_SHA")"
+          REPO_URL="https://github.com/${{ github.repository }}"
+          BASE="$REPO_URL/releases/download/$GITHUB_REF_NAME"
+          SDK_VERSION="$(grep -A1 'name = "rpi-plugin-sdk"' Cargo.lock | grep version | cut -d'"' -f2)"
+          MANIFEST=rpi-extension.json
+          {
+            echo '{'
+            echo "  \"schema_version\": 1,"
+            echo "  \"name\": \"$PACKAGE\","
+            echo "  \"version\": \"$VERSION\","
+            echo "  \"repository\": \"$REPO_URL\","
+            echo "  \"tag\": \"$GITHUB_REF_NAME\","
+            echo "  \"source_commit\": \"$COMMIT\","
+            echo "  \"sdk\": { \"version\": \"$SDK_VERSION\", \"plugin_abi\": 4 },"
+            echo '  "targets": {'
+          } > "$MANIFEST"
+          first=true
+          for asset in assets/*.zip; do
+            name="$(basename "$asset")"
+            target="${name#$PACKAGE-$VERSION-}"; target="${target%.zip}"
+            sha="$(sha256sum "$asset" | cut -d' ' -f1)"
+            size="$(wc -c < "$asset")"
+            lib="jianjie_rpi_notify.dll"
+            [[ "$target" == *darwin* ]] && lib="libjianjie_rpi_notify.dylib"
+            # 库哈希：从归档内提取库文件单独计算（技能要求 library.sha256 对库文件本身）。
+            libsha="$(unzip -p "$asset" "$lib" | sha256sum | cut -d' ' -f1)"
+            $first || echo ',' >> "$MANIFEST"
+            first=false
+            cat >> "$MANIFEST" <<EOF
+              "$target": {
+                "url": "$BASE/$name",
+                "format": "zip",
+                "size": $size,
+                "sha256": "$sha",
+                "library": { "path": "$lib", "sha256": "$libsha" }
+              }
+          EOF
+          done
+          echo '  }' >> "$MANIFEST"
+          echo '}' >> "$MANIFEST"
+          jq -e . "$MANIFEST" >/dev/null
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "${{ github.repository }}" \
+            --title "$GITHUB_REF_NAME" --notes "jianjie-rpi-notify release" --latest || true
+          gh release upload "$GITHUB_REF_NAME" assets/*.zip --repo "${{ github.repository }}" --clobber
+          gh release upload "$GITHUB_REF_NAME" rpi-extension.json --repo "${{ github.repository }}" --clobber
