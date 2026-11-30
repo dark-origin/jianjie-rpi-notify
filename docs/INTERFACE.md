@@ -101,7 +101,9 @@ pub(crate) fn build_channels(configs: &[ChannelConfig]) -> Vec<Box<dyn NotifyCha
 | `alert_dedupe_secs` | `600` | 错误告警去重窗口 |
 | `max_field_length` | `240` | 卡片单字段限长 |
 | `max_result_length` | `8000` | 摘要正文限长 |
-| `summarizer.*` | 见 README | 摘要模型/提示词等 |
+| `summarizer.provider` | `zai` | 凭据所属 provider（models.json providers 键名） |
+| `summarizer.model` | `glm-5.3-flash` | 该 provider 下的模型 ID；旧 `provider/model` 合并写法兼容 |
+| `summarizer.*` | 见 README | 摘要输出上限/超时/提示词等 |
 
 ## 4. Rust 模块布局
 

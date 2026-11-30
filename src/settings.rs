@@ -37,8 +37,10 @@ pub(crate) struct Settings {
 pub(crate) struct Summarizer {
     /// 是否启用摘要；false 时任务完成卡直推原文截断。
     pub enabled: bool,
-    /// 摘要模型，`provider/model` 形式（如 `zai/glm-5.3-flash`）。
-    /// models.json 按 provider 键定位凭据与 endpoint；不带 provider 前缀时遍历全部 provider 匹配。
+    /// 凭据与 endpoint 所属 provider（models.json providers 的键名）。
+    /// 空串时兼容旧写法：`model` 用 `provider/model` 形式或裸名自动匹配。
+    pub provider: String,
+    /// 摘要模型 ID（models.json 中该 provider 下 models 的 id）。
     pub model: String,
     /// 摘要输出 token 上限。
     pub max_tokens: u32,
@@ -66,7 +68,8 @@ impl Default for Summarizer {
         Self {
             // 默认关闭：摘要属外发行为，需显式启用。
             enabled: false,
-            model: "zai/glm-5.3-flash".into(),
+            provider: "zai".into(),
+            model: "glm-5.3-flash".into(),
             max_tokens: 2_048,
             timeout: Duration::from_secs(120),
             max_context_chars: 16_000,
@@ -142,6 +145,7 @@ impl std::fmt::Debug for Summarizer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Summarizer")
             .field("enabled", &self.enabled)
+            .field("provider", &self.provider)
             .field("model", &self.model)
             .field("max_tokens", &self.max_tokens)
             .field("timeout", &self.timeout)
@@ -198,6 +202,9 @@ struct FileChannel {
 struct FileSummarizer {
     #[serde(default)]
     enabled: Option<bool>,
+    /// provider 键名；显式配置时 model 即裸模型 ID（推荐写法）。
+    #[serde(default)]
+    provider: Option<String>,
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
@@ -291,7 +298,11 @@ impl Settings {
         };
         let s = &mut self.summarizer;
         s.enabled = sum.enabled.unwrap_or(s.enabled);
+        if let Some(provider) = &sum.provider {
+            s.provider = provider.trim().to_string().to_string();
+        }
         if let Some(model) = &sum.model {
+            // model 不再承担 provider 前缀职责：provider/model 合并写法在 resolve 时兼容。
             s.model = model.clone();
         }
         s.max_tokens = sum.max_tokens.unwrap_or(s.max_tokens);
@@ -304,12 +315,32 @@ impl Settings {
     }
 
     /// 从 rpi 的 models.json 解析摘要模型的 endpoint 与 key。
-    /// 找不到 provider/model 时保持空串：发送侧视为摘要不可用，回退原文。
+    /// `provider` 显式配置时 model 即裸 ID（推荐）；provider 缺失时兼容旧
+    /// `provider/model` 合并写法与裸名遍历。找不到时禁用摘要，回退原文。
     fn resolve_summarizer_credentials(&mut self) {
-        let Some((base_url, api_key, api_model)) = lookup_model_credentials(&self.summarizer.model)
+        let mut provider = self.summarizer.provider.clone();
+        let mut model = self.summarizer.model.clone();
+        // 兼容旧合并写法：model 含 "/" 且未显式配 provider 时拆出 provider。
+        if provider.is_empty() {
+            if let Some((split_provider, bare)) = model.split_once('/') {
+                if provider_exists(split_provider) {
+                    provider = split_provider.to_string();
+                    model = bare.to_string();
+                }
+            }
+        }
+        let Some((base_url, api_key, api_model)) = lookup_model_credentials(&provider, &model)
         else {
             self.summarizer.enabled = false;
             return;
+        };
+        let merged_display = provider.is_empty() || self.summarizer.model.contains('/');
+        self.summarizer.provider = provider.clone();
+        // 合并写法来源：展示统一为 provider/model；显式 provider 时 model 保持裸 ID。
+        self.summarizer.model = if merged_display {
+            format!("{provider}/{model}")
+        } else {
+            model
         };
         self.summarizer.base_url = base_url;
         self.summarizer.api_key = api_key;
@@ -345,16 +376,17 @@ impl Settings {
 }
 
 /// 在 rpi 的 models.json 中查找摘要模型的 endpoint 与 key。
-/// `model` 支持 `provider/model` 形式（如 `zai/glm-5.3-flash`），直接按 provider 键定位；
-/// 裸模型名则遍历全部 provider 按 model id 匹配。找不到返回 None。
-fn lookup_model_credentials(model: &str) -> Option<(String, String, String)> {
+/// `provider` 非空时按键定位、`model` 即该 provider 下的完整模型 ID；
+/// `provider` 为空时遍历全部 provider 按 model id 匹配。找不到返回 None。
+fn lookup_model_credentials(provider: &str, model: &str) -> Option<(String, String, String)> {
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
-    lookup_model_credentials_in(std::path::Path::new(&home), model)
+    lookup_model_credentials_in(std::path::Path::new(&home), provider, model)
 }
 
 /// 按指定 home 目录查找，便于测试注入临时 models.json。
 fn lookup_model_credentials_in(
     home: &std::path::Path,
+    provider: &str,
     model: &str,
 ) -> Option<(String, String, String)> {
     let path = home.join(".rpi/agent/models.json");
@@ -362,25 +394,43 @@ fn lookup_model_credentials_in(
     let value: Value = serde_json::from_str(&source).ok()?;
     let providers = value.get("providers")?.as_object()?;
 
-    // provider/model 形式：拆分后直接定位指定 provider。
-    if let Some((provider_id, bare_model)) = model.split_once('/') {
-        match providers.get(provider_id) {
-            Some(provider) => return credentials_for(provider, bare_model),
-            // provider 不存在：可能是裸模型名误拆（如 group/cheap-first），提示定位。
-            None => eprintln!(
-                "[rpi-notify] models.json 无 provider “{provider_id}”（model={model}）；若模型名本身含“/”请改用裸名配置"
-            ),
+    // 显式 provider：直接定位，model 即该 provider 下的完整 ID（可含 "/"）。
+    if !provider.is_empty() {
+        match providers.get(provider) {
+            Some(found) => return credentials_for(found, model),
+            None => eprintln!("[rpi-notify] models.json 无 provider “{provider}”"),
         }
         return None;
     }
 
-    // 裸模型名：遍历全部 provider（兼容旧行为）。
-    for provider in providers.values() {
-        if let Some(found) = credentials_for(provider, model) {
-            return Some(found);
+    // 未配 provider：遍历全部 provider 按 model id 匹配（兼容旧行为）。
+    for found in providers.values() {
+        if let Some(credentials) = credentials_for(found, model) {
+            return Some(credentials);
         }
     }
     None
+}
+
+/// 判断 models.json 是否存在指定 provider 键（合并写法拆分前的校验）。
+fn provider_exists(provider: &str) -> bool {
+    let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) else {
+        return false;
+    };
+    let path = std::path::Path::new(&home).join(".rpi/agent/models.json");
+    let Ok(source) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    serde_json::from_str::<Value>(&source)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("providers")?
+                .as_object()?
+                .contains_key(provider)
+                .then_some(())
+        })
+        .is_some()
 }
 
 /// 在单个 provider 配置中查模型，命中则返回 (baseUrl, apiKey, 裸模型名)。
@@ -433,7 +483,8 @@ mod tests {
     fn summarizer_defaults_reference_flash_model() {
         let s = Summarizer::default();
         assert!(!s.enabled);
-        assert_eq!(s.model, "zai/glm-5.3-flash");
+        assert_eq!(s.provider, "zai");
+        assert_eq!(s.model, "glm-5.3-flash");
         assert!(s.base_url.is_empty());
         // 空提示词回退内置默认。
         assert_eq!(s.effective_prompt(), DEFAULT_SUMMARY_PROMPT);
@@ -455,17 +506,32 @@ mod tests {
             r#"{"providers":{"zai":{"baseUrl":"https://open.bigmodel.cn/api/paas/v4","apiKey":"test-key","models":[{"id":"glm-5.3-flash"}]}}}"#,
         )
         .unwrap();
-        let found = lookup_model_credentials_in(&dir, "zai/glm-5.3-flash");
-        assert!(found.is_some(), "provider/model 形式应能解析");
+        // 推荐：显式 provider + 裸模型 ID。
+        let found = lookup_model_credentials_in(&dir, "zai", "glm-5.3-flash");
+        assert!(found.is_some(), "provider+model 显式形式应能解析");
         let (base, _key, api_model) = found.unwrap();
         assert!(!base.is_empty());
         assert!(base.starts_with("https://"), "{base}");
-        // api_model 必须是剥离 provider 前缀的裸名（API 请求体用）。
+        // api_model 必须是裸名（API 请求体用）。
         assert_eq!(api_model, "glm-5.3-flash");
-        // 裸名兼容路径也应命中（同一临时目录内遍历 provider）。
-        assert!(lookup_model_credentials_in(&dir, "glm-5.3-flash").is_some());
+        // 模型 ID 含 "/" 时在显式 provider 下完整匹配。
+        std::fs::write(
+            dir.join(".rpi/agent/models.json"),
+            r#"{"providers":{"magpie":{"baseUrl":"https://m.example/v1","apiKey":"k","models":[{"id":"auto/glm-5.3-flash"}]}}}"#,
+        )
+        .unwrap();
+        let found = lookup_model_credentials_in(&dir, "magpie", "auto/glm-5.3-flash");
+        assert!(found.is_some(), "含斜杠的模型 ID 应完整匹配");
+        assert_eq!(found.unwrap().2, "auto/glm-5.3-flash");
+        // 裸名兼容路径也应命中（provider 为空时遍历；恢复 zai 数据供匹配）。
+        std::fs::write(
+            rpi_dir.join("models.json"),
+            r#"{"providers":{"zai":{"baseUrl":"https://open.bigmodel.cn/api/paas/v4","apiKey":"test-key","models":[{"id":"glm-5.3-flash"}]}}}"#,
+        )
+        .unwrap();
+        assert!(lookup_model_credentials_in(&dir, "", "glm-5.3-flash").is_some());
         // 不存在的 provider 应返回 None。
-        assert!(lookup_model_credentials_in(&dir, "no-such-provider/glm-5.3-flash").is_none());
+        assert!(lookup_model_credentials_in(&dir, "no-such-provider", "glm-5.3-flash").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

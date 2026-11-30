@@ -52,7 +52,8 @@ webhook 未配置或 `enabled: false` 时扩展静默降级：注册照常完成
 {
   "summarizer": {
     "enabled": true,
-    "model": "zai/glm-5.3-flash",
+    "provider": "zai",
+    "model": "glm-5.3-flash",
     "max_tokens": 2048,
     "timeout_secs": 120,
     "max_context_chars": 16000,
@@ -61,9 +62,10 @@ webhook 未配置或 `enabled: false` 时扩展静默降级：注册照常完成
 }
 ```
 
-`model` 使用 `提供商/模型` 形式，提供商为 `~/.rpi/agent/models.json` 中 providers 的键名，
-凭据（baseUrl / apiKey）从该 provider 读取。裸模型名（不带前缀）仍兼容：遍历全部
-provider 按 model id 匹配。
+`provider` 为 `~/.rpi/agent/models.json` 中 providers 的键名，`model` 为该 provider
+下 models 的 id（可含 `/`，如 `auto/glm-5.3-flash`）；凭据（baseUrl / apiKey）从
+provider 读取。旧合并写法（`model` 写成 `provider/model`）仍兼容：自动拆分后按
+provider 定位。
 
 - **发送的数据**：本轮最后一条 assistant 正文（不做脱敏），按 `max_result_length` 限长后截取 `max_context_chars` 送入模型；凭据不发送，仅以 Bearer 头认证。
 - **凭据来源**：运行时从 `~/.rpi/agent/models.json` 按 `model` ID 解析 provider 的 `baseUrl` 与 `apiKey`，不写入日志。
