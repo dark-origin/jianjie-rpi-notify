@@ -531,11 +531,62 @@ fn on_message_end(event, owner) {
 }
 }
 
+/// ask_user 工具的注册名（rpi-ask-user 扩展 `register_tool` 固定名称）。
+/// 仅按工具名过滤：`UiPromptStart` 等弹窗事件会被所有 TUI 选择器共用，无法区分来源。
+const ASK_USER_TOOL: &str = "ask_user";
+
+/// 从 ask_user 调用参数中提取问题文本（取第一条 question，可含多条顺序问题）。
+fn ask_user_question(params: &str, max_len: usize) -> String {
+    let parsed = serde_json::from_str::<Value>(params).ok();
+    let question = parsed
+        .as_ref()
+        .and_then(|v| v.get("questions"))
+        .and_then(Value::as_array)
+        .and_then(|qs| qs.first())
+        .and_then(|q| q.get("question"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .unwrap_or("（参数中未包含问题文本）");
+    clip(question, max_len)
+}
+
+rpi_plugin_sdk::event_handler! {
+fn on_tool_execution_start(event, owner) {
+    let Some(registration) = crate::lookup(owner) else { return 0; };
+    let Some(sender) = &registration.sender else { return 0; };
+    // 精确过滤：只处理 ask_user 工具，其他扩展/内置功能的弹窗不触发通知。
+    let Some(tool) = event.tool_call() else { return 0 };
+    if tool.tool_name != ASK_USER_TOOL {
+        return 0;
+    }
+    let session = std::env::current_dir()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| "未知目录".into());
+    let summary = ask_user_question(&tool.params, sender.settings.max_result_length);
+    let key = stable_dedupe_key("人工介入", &session, &tool.tool_call_id);
+    sender.send(
+        "人工介入",
+        notification(
+            "人工介入",
+            &session,
+            summary,
+            "",
+            ASK_USER_TOOL,
+            "等待输入",
+        ),
+        key,
+    );
+    0
+}
+}
+
 /// 事件订阅清单：`(tag, handler)`，注册与测试共用一份，防止漂移。
 pub(crate) fn registrations() -> Vec<(EventTag, rpi_plugin_sdk::EventHandlerFn)> {
     vec![
         (EventTag::AgentSettled, on_agent_settled),
         (EventTag::MessageEnd, on_message_end),
+        (EventTag::ToolExecutionStart, on_tool_execution_start),
     ]
 }
 
@@ -559,6 +610,30 @@ mod tests {
         let text = "api_key: sk-123\ntoken = abc123\n普通: 保留";
         let output = clip(text, 200);
         assert!(output.contains("api_key: sk-123"), "{output}");
+    }
+
+    #[test]
+    fn ask_user_question_extracts_first_question_and_clips() {
+        let params = r#"{"questions":[{"id":"q1","question":"选哪个方案？","options":["A","B"]},{"id":"q2","question":"第二个"}]}"#;
+        assert_eq!(ask_user_question(params, 100), "选哪个方案？");
+        // 缺 questions 字段或非 JSON 时回退到占位文案。
+        assert_eq!(ask_user_question("{}", 100), "（参数中未包含问题文本）");
+        assert_eq!(
+            ask_user_question("not-json", 100),
+            "（参数中未包含问题文本）"
+        );
+        // 超长问题被限长截断。
+        let long = ask_user_question(
+            r#"{"questions":[{"question":"x"}]}"#.replace("x", &"长".repeat(500)).as_str(),
+            50,
+        );
+        assert!(long.chars().count() <= 50);
+    }
+
+    #[test]
+    fn ask_user_tool_name_is_exact_match_target() {
+        // 过滤依赖精确工具名；与 rpi-ask-user 注册名保持一致。
+        assert_eq!(ASK_USER_TOOL, "ask_user");
     }
 
     #[test]
