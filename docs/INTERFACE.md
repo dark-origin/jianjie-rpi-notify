@@ -1,12 +1,15 @@
 # 通知扩展接口文档
 
-版本：0.2.0（渠道分层重构）
+版本：0.3.0（错误告警重构 + 结算统一出卡）
 
-## 1. 对外行为接口（不变）
+## 1. 对外行为接口（0.3.0）
 
 | 项 | 说明 |
 |---|---|
-| 订阅事件 | `AgentSettled`（任务完成卡）、`MessageEnd`（正文缓存 + 错误告警卡） |
+| 订阅事件 | `AgentSettled`（卡投递：任务完成 / 错误告警）、`MessageEnd`（仅缓存本轮最后一条 assistant 终态：正文、`stopReason`、`errorMessage`、`model`） |
+| 出卡规则 | 结算时无缓存终态则不出任何卡；终态 `stopReason=error/aborted/length` 出错误告警，否则出任务完成。同一轮最多一张卡；重试中的失败尝试不单独告警 |
+| 错误告警正文 | 先报 `停止原因`，再从 `errorMessage` 拆出 `HTTP 状态` / `错误类型` / `错误信息` / 限额与工作区，并附 provider 原始响应 JSON（结构化解析失败则原文回退） |
+| 告警后过滤 | 发出错误告警后，下一张摘要是空或占位的「任务完成」卡直接丢弃（标记按 `(owner, 会话)` 记录，5 分钟窗口；新一轮 `MessageEnd` 到达即清除） |
 | 卡片渲染 | `templates/*.jsonc`，键 `任务完成` / `错误告警` / `人工介入`；缺失回退内置骨架 |
 | 去重 | 稳定键 = 事件类型 + 会话 + 正文摘要；窗口 `dedupe_ttl_secs`（告警用 `alert_dedupe_secs`） |
 | LLM 摘要 | OpenAI 兼容 endpoint，模型 `provider/model` 形式；失败回退原文并分区展示原因 |

@@ -5,8 +5,15 @@
 
 | 事件 | 触发 | 卡片 |
 | --- | --- | --- |
-| `AgentSettled` | 一轮任务完成 | 绿色「任务完成」，摘要为最近一条 assistant 正文 |
-| `MessageEnd`（assistant，`stopReason=error/aborted/length`） | 回复异常终止 | 红色「错误告警」 |
+| `AgentSettled` | 一轮任务正常结束 | 绿色「任务完成」，摘要为最近一条 assistant 正文 |
+| `AgentSettled` | 一轮任务以 `stopReason=error/aborted/length` 结束 | 红色「错误告警」，正文含完整模型错误（HTTP 状态 / 错误类型 / 错误信息 / 限额 / 工作区）＋ provider 原始响应 JSON ＋本轮已产生的输出 |
+
+`MessageEnd` 只缓存本轮最终 assistant 消息的终态（正文、停止原因、`errorMessage`、模型），
+卡片统一在 `AgentSettled` 出一次：同一轮不会出现「错误告警 + 任务完成」两条相互矛盾的通知，
+重试过程中的失败尝试也不会单独告警。
+
+发出错误告警后，紧跟的下一张「任务完成」卡若没有任何实际内容（摘要空或仅为占位文案），
+则直接丢弃，不再推送。
 
 ## 构建
 

@@ -369,14 +369,136 @@ fn is_assistant(value: &Value) -> bool {
     }
 }
 
+/// 提取 MessageEnd 载荷里的模型错误原文（rpi-ai 把 provider 报错写入 errorMessage），
+/// 例如 `http error 429: {"type":"error",...}`。
+fn model_error_message(value: &Value) -> Option<String> {
+    ["errorMessage", "error_message"]
+        .iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+/// 载荷里的模型标识：assistant 消息带 `provider` 与 `model`，拼成 `provider/model`。
+fn model_label(value: &Value) -> String {
+    let model = value
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let provider = value
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    match (provider.is_empty(), model.is_empty()) {
+        (true, _) => model.to_string(),
+        (false, true) => provider.to_string(),
+        (false, false) => format!("{provider}/{model}"),
+    }
+}
+
+/// 拆分 provider 错误原文：`http error 429: {json}` → (HTTP 状态, JSON 正文)。
+fn split_http_error(raw: &str) -> (Option<&str>, &str) {
+    let text = raw.trim();
+    if let Some(rest) = text.strip_prefix("http error ") {
+        if let Some((code, body)) = rest.split_once(':') {
+            let code = code.trim();
+            if !code.is_empty() {
+                return (Some(code), body.trim());
+            }
+        }
+    }
+    if let Some(rest) = text.strip_prefix("http error:") {
+        return (None, rest.trim());
+    }
+    (None, text)
+}
+
+/// 把 provider 错误原文整理成卡片可读字段；结构化解析失败时回退原文。
+fn error_detail_block(raw: &str) -> String {
+    let (http, body) = split_http_error(raw);
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(http) = http {
+        lines.push(format!("**HTTP 状态** {http}"));
+    }
+    let parsed = serde_json::from_str::<Value>(body).ok();
+    let kind = parsed
+        .as_ref()
+        .and_then(|value| {
+            value
+                .pointer("/error/type")
+                .or_else(|| value.pointer("/error/code"))
+        })
+        .and_then(Value::as_str);
+    let message = parsed
+        .as_ref()
+        .and_then(|value| value.pointer("/error/message"))
+        .and_then(Value::as_str);
+    if kind.is_none() && message.is_none() {
+        lines.push(format!("**错误信息** {}", body.trim()));
+        return lines.join("\n");
+    }
+    if let Some(kind) = kind {
+        lines.push(format!("**错误类型** {kind}"));
+    }
+    if let Some(message) = message {
+        lines.push(format!("**错误信息** {message}"));
+    }
+    for (label, pointer) in [
+        ("限额类型", "/metadata/limitName"),
+        ("工作区", "/metadata/workspace"),
+    ] {
+        if let Some(value) = parsed
+            .as_ref()
+            .and_then(|value| value.pointer(pointer))
+            .and_then(Value::as_str)
+        {
+            lines.push(format!("**{label}** {value}"));
+        }
+    }
+    // 附带原始响应 JSON（provider 返回的完整正文，不做重序列化），
+    // 便于事后排查结构化字段未覆盖的内容。
+    // 不使用```围栏：飞书卡片的 markdown 组件对代码围栏支持不可靠，
+    // 会原样显示反引号。
+    let body = body.trim();
+    if !body.is_empty() {
+        lines.push(format!("**原始响应**\n{body}"));
+    }
+    lines.join("\n")
+}
+
+/// 错误卡正文：停止原因 + 完整 provider 错误 + 本轮已产生的输出。
+fn error_alert_summary(stop: &str, error: Option<&str>, text: &str) -> String {
+    let mut out = format!("**停止原因** {stop}");
+    if let Some(error) = error {
+        out.push('\n');
+        out.push_str(&error_detail_block(error));
+    }
+    let text = text.trim();
+    if !text.is_empty() {
+        out.push_str(&format!("\n\n**本轮输出**\n{text}"));
+    }
+    out
+}
+
+/// 提取 assistant 消息的停止原因（rpi 序列化为 camelCase 的 `stopReason`）。
+fn stop_reason(value: &Value) -> Option<&str> {
+    ["stopReason", "stop_reason"]
+        .iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_str))
+}
+
+/// 停止原因是否为异常终止（error / aborted / length）。
+fn is_error_stop_text(stop: Option<&str>) -> bool {
+    matches!(stop, Some("error") | Some("aborted") | Some("length"))
+}
+
 /// 停止原因是否为错误（rpi 归一化前的原始值或 snake_case）。
+#[cfg(test)]
 fn is_error_stop(value: &Value) -> bool {
-    ["stopReason", "stop_reason"].iter().any(|key| {
-        matches!(
-            value.get(*key).and_then(Value::as_str),
-            Some("error") | Some("aborted") | Some("length")
-        )
-    })
+    is_error_stop_text(stop_reason(value))
 }
 
 /// 生成 `[类型] 标题` 形式的卡片标题。
@@ -428,15 +550,59 @@ fn on_agent_settled(event, owner) {
     let session = std::env::current_dir()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|_| "未知目录".into());
-    // AgentSettled 无正文载荷；摘要取本轮最后一次 assistant 文本由 MessageEnd 缓存，
-    // 缓存键含 owner 与会话：跨注册/跨会话不串用；取后即消费。
-    let summary = take_cached_assistant(owner as usize, &session)
-        .unwrap_or_else(|| "任务已完成（无可用正文摘要）".into());
+    // 本轮最后一次 assistant 消息由 MessageEnd 缓存；只在结算时出口卡：
+    // 重试中的失败尝试不会被单独告警，最终成功也不会遗留红色告警卡。
+    // 无终态（未收到 assistant 消息，或本次结算已被前面的结算消费）时不出任何卡：
+    // 不能把“缺数据”当成“任务完成”的证据。
+    let Some(outcome) = take_cached_outcome(owner as usize, &session) else {
+        return 0;
+    };
+    if is_error_stop_text(outcome.stop.as_deref()) {
+        let stop = outcome.stop.as_deref().unwrap_or("error");
+        let summary = error_alert_summary(stop, outcome.error.as_deref(), &outcome.text);
+        let key = stable_dedupe_key(
+            "错误告警",
+            &session,
+            &format!(
+                "{stop}|{}",
+                outcome.error.as_deref().unwrap_or(&outcome.text)
+            ),
+        );
+        sender.send(
+            "错误告警",
+            notification(
+                "错误告警",
+                &session,
+                clip(&summary, sender.settings.max_result_length),
+                &outcome.model,
+                "",
+                "异常终止",
+            ),
+            key,
+        );
+        // 记录告警：后续紧跟着的无内容完成卡直接丢弃。
+        mark_alerted(owner as usize, &session);
+        return 0;
+    }
+    // 正常结束：摘要为空时用占位文案，但模型一并带上。
+    let summary = outcome.text.trim().to_string();
+    // 刚发过告警，而这张完成卡没有实际内容（摘要空/占位）——它不带任何新信息，
+    // 只是错误轮的尾巴，丢弃以免与告警卡自相矛盾。标记总是消费，
+    // 避免残留到后面的轮次误吞正常卡片。
+    let alerted = take_alerted(owner as usize, &session);
+    if alerted && card_is_empty(&summary) {
+        return 0;
+    }
+    let summary = if summary.is_empty() {
+        PLACEHOLDER_SUMMARY.to_string()
+    } else {
+        clip(&summary, sender.settings.max_result_length)
+    };
     let notification = notification(
         "任务完成",
         &session,
-        clip(&summary, sender.settings.max_result_length),
-        "",
+        summary.clone(),
+        &outcome.model,
         "",
         "已完成",
     );
@@ -446,23 +612,35 @@ fn on_agent_settled(event, owner) {
 }
 }
 
-/// 最近一次 assistant 正文缓存：按 (owner, 会话) 归属，结算时消费。
-type AssistantCache = std::collections::HashMap<(usize, String), String>;
-static LAST_ASSISTANT: std::sync::LazyLock<Mutex<AssistantCache>> =
-    std::sync::LazyLock::new(|| Mutex::new(AssistantCache::new()));
+/// 本轮最后一次 assistant 消息的终态：正文、停止原因、provider 错误原文与模型。
+#[derive(Clone, Debug, Default)]
+struct LastOutcome {
+    text: String,
+    stop: Option<String>,
+    error: Option<String>,
+    model: String,
+}
 
-/// 写入当前注册 + 会话的缓存；结算时由 take_cached_assistant 取走。
-fn cache_assistant(owner: usize, session: &str, text: String, max_len: usize) {
+/// 最近一次 assistant 消息缓存：按 (owner, 会话) 归属，结算时消费。
+type OutcomeCache = std::collections::HashMap<(usize, String), LastOutcome>;
+static LAST_ASSISTANT: std::sync::LazyLock<Mutex<OutcomeCache>> =
+    std::sync::LazyLock::new(|| Mutex::new(OutcomeCache::new()));
+
+/// 写入当前注册 + 会话的缓存；结算时由 take_cached_outcome 取走。
+fn cache_outcome(owner: usize, session: &str, outcome: LastOutcome, max_len: usize) {
     // 写入前限长，避免超长 assistant 正文全文驻留内存。
-    let text = clip(&text, max_len);
+    let outcome = LastOutcome {
+        text: clip(&outcome.text, max_len),
+        ..outcome
+    };
     LAST_ASSISTANT
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .insert((owner, session.to_string()), text);
+        .insert((owner, session.to_string()), outcome);
 }
 
-/// 取走并移除当前注册 + 会话的缓存正文（结算消费，避免重复使用旧正文）。
-fn take_cached_assistant(owner: usize, session: &str) -> Option<String> {
+/// 取走并移除当前注册 + 会话的缓存终态（结算消费，避免重复使用旧值）。
+fn take_cached_outcome(owner: usize, session: &str) -> Option<LastOutcome> {
     LAST_ASSISTANT
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -475,6 +653,52 @@ pub(crate) fn clear_cache_for_owner(owner: usize) {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .retain(|(cached_owner, _), _| *cached_owner != owner);
+    ALERTED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .retain(|(alerted_owner, _), _| *alerted_owner != owner);
+}
+
+/// 完成卡无正文时的占位文案（与结算处理保持一致）。
+const PLACEHOLDER_SUMMARY: &str = "任务已完成（无可用正文摘要）";
+
+/// 完成卡是否“没有实际内容”：摘要空或仅为占位文案。
+fn card_is_empty(summary: &str) -> bool {
+    let text = summary.trim();
+    text.is_empty() || text == PLACEHOLDER_SUMMARY
+}
+
+/// 已发告警标记的保留窗口：超过窗口的标记视为过期（下一轮不再是告警的尾巴）。
+const ALERTED_TTL: Duration = Duration::from_secs(300);
+
+/// 刚发过告警的会话标记：按 (owner, 会话) 记录时间戳，结算时消费。
+static ALERTED: std::sync::LazyLock<Mutex<HashMap<(usize, String), Instant>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 记录当前注册 + 会话刚发过错误告警。
+fn mark_alerted(owner: usize, session: &str) {
+    ALERTED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert((owner, session.to_string()), Instant::now());
+}
+
+/// 取走并判定当前注册 + 会话是否刚发过告警（超窗口视为未发）。
+fn take_alerted(owner: usize, session: &str) -> bool {
+    ALERTED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&(owner, session.to_string()))
+        .is_some_and(|at| at.elapsed() < ALERTED_TTL)
+}
+
+/// 清除当前注册 + 会话的告警标记：新一轮已有新的 assistant 终态时，
+/// 旧的“告警尾巴”标记不再适用。
+fn clear_alerted(owner: usize, session: &str) {
+    ALERTED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&(owner, session.to_string()));
 }
 
 rpi_plugin_sdk::event_handler! {
@@ -494,39 +718,26 @@ fn on_message_end(event, owner) {
     let session = std::env::current_dir()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|_| "未知目录".into());
-    cache_assistant(
+    // MessageEnd 只缓存终态（正文/停止原因/错误原文），卡片的发送与去重统一放到
+    // AgentSettled：一轮内的中间消息和重试中的失败尝试不会各自推一张卡。
+    // 新一轮已有 assistant 终态，旧的告警尾巴标记不再适用。
+    clear_alerted(owner as usize, &session);
+    let max_len = registration
+        .sender
+        .as_ref()
+        .map(|s| s.settings.max_result_length)
+        .unwrap_or(8_000);
+    cache_outcome(
         owner as usize,
         &session,
-        text.clone(),
-        registration
-            .sender
-            .as_ref()
-            .map(|s| s.settings.max_result_length)
-            .unwrap_or(8_000),
+        LastOutcome {
+            text,
+            stop: stop_reason(&value).map(str::to_string),
+            error: model_error_message(&value),
+            model: model_label(&value),
+        },
+        max_len,
     );
-    // stopReason=error 时补发红色告警卡（独立告警去重窗口）。
-    if is_error_stop(&value) {
-        if let Some(sender) = &registration.sender {
-            let stop = value
-                .get("stopReason")
-                .or_else(|| value.get("stop_reason"))
-                .and_then(Value::as_str)
-                .unwrap_or("error");
-            let key = stable_dedupe_key("错误告警", &session, &format!("{stop}|{text}"));
-            sender.send(
-                "错误告警",
-                notification(
-                    "错误告警",
-                    &session,
-                    clip(&format!("停止原因：{stop}\n\n{text}"), sender.settings.max_result_length),
-                    "",
-                    "",
-                    "异常终止",
-                ),
-                key,
-            );
-        }
-    }
     0
 }
 }
@@ -654,21 +865,21 @@ mod tests {
     #[test]
     fn clear_cache_for_owner_removes_only_that_owner() {
         // 用独立键避免与其他测试并行共享全局 static 的交叉干扰。
-        cache_assistant(101, "T1", "A".into(), 100);
-        cache_assistant(102, "T1", "B".into(), 100);
+        cache_outcome(101, "T1", outcome("A"), 100);
+        cache_outcome(102, "T1", outcome("B"), 100);
         clear_cache_for_owner(101);
-        assert_eq!(take_cached_assistant(101, "T1"), None);
-        assert_eq!(take_cached_assistant(102, "T1").as_deref(), Some("B"));
+        assert!(take_cached_outcome(101, "T1").is_none());
+        assert_eq!(take_cached_outcome(102, "T1").unwrap().text, "B");
     }
 
     #[test]
     fn cached_assistant_is_length_bounded() {
-        cache_assistant(9, "C:\\c", "x".repeat(500), 100);
-        let cached = take_cached_assistant(9, "C:\\c").expect("cached");
+        cache_outcome(9, "C:\\c", outcome(&"x".repeat(500)), 100);
+        let cached = take_cached_outcome(9, "C:\\c").expect("cached");
         assert!(
-            cached.chars().count() <= 100,
+            cached.text.chars().count() <= 100,
             "len={}",
-            cached.chars().count()
+            cached.text.chars().count()
         );
     }
 
@@ -707,19 +918,163 @@ mod tests {
 
     #[test]
     fn assistant_cache_is_per_owner_and_session_and_consumed() {
-        cache_assistant(201, "T2", "A 的正文".into(), 8000);
-        cache_assistant(202, "T2", "B 的正文".into(), 8000);
+        cache_outcome(201, "T2", outcome("A 的正文"), 8000);
+        cache_outcome(202, "T2", outcome("B 的正文"), 8000);
         // 不同 owner 不串用。
-        assert_eq!(
-            take_cached_assistant(202, "T2").as_deref(),
-            Some("B 的正文")
-        );
+        assert_eq!(take_cached_outcome(202, "T2").unwrap().text, "B 的正文");
         // 消费后不残留（同一会话重复结算不再拿到旧正文）。
-        assert_eq!(take_cached_assistant(202, "T2"), None);
-        assert_eq!(
-            take_cached_assistant(201, "T2").as_deref(),
-            Some("A 的正文")
+        assert!(take_cached_outcome(202, "T2").is_none());
+        assert_eq!(take_cached_outcome(201, "T2").unwrap().text, "A 的正文");
+    }
+
+    /// 构造仅含正文的缓存终态。
+    fn outcome(text: &str) -> LastOutcome {
+        LastOutcome {
+            text: text.into(),
+            ..LastOutcome::default()
+        }
+    }
+
+    #[test]
+    fn error_detail_block_includes_raw_response_json() {
+        // 结构化字段之外，还要保留 provider 返回的原始 JSON 正文。
+        let raw = r#"http error 429: {"type":"error","error":{"type":"GoUsageLimitError","message":"limit reached"},"metadata":{"workspace":"wrk_01","limitName":"monthly"}}"#;
+        let block = error_detail_block(raw);
+        assert!(block.contains("**原始响应**\n{"), "{block}");
+        assert!(block.contains("\"limitName\":\"monthly\""), "{block}");
+        assert!(block.contains("\"workspace\":\"wrk_01\""), "{block}");
+    }
+
+    #[test]
+    fn error_detail_block_renders_real_session_payload() {
+        // 取自真实会话记录，逐字段校对提取结果。
+        let raw = r#"http error 429: {"type":"error","error":{"type":"GoUsageLimitError","message":"OpenCode Go usage limit reached (monthly, resets in 7d 2h). To keep going now, turn on Extra Usage at https://opencode.ai/console/wrk_01KPT79WXGQJG5HNYK9RMANZ4M/go."},"metadata":{"workspace":"wrk_01KPT79WXGQJG5HNYK9RMANZ4M","limitName":"monthly"}}"#;
+        let block = error_detail_block(raw);
+        assert!(block.contains("**HTTP 状态** 429"), "{block}");
+        assert!(block.contains("**错误类型** GoUsageLimitError"), "{block}");
+        assert!(block.contains("resets in 7d 2h"), "{block}");
+        assert!(block.contains("**限额类型** monthly"), "{block}");
+        assert!(
+            block.contains("**工作区** wrk_01KPT79WXGQJG5HNYK9RMANZ4M"),
+            "{block}"
         );
+        assert!(block.contains("**原始响应**"), "{block}");
+        // 原始 JSON 不应被重序列化打乱字段顺序或丢内容。
+        assert!(block.contains(r#""type":"error""#), "{block}");
+    }
+
+    #[test]
+    fn empty_completed_card_is_filtered_after_alert() {
+        // 空摘要 / 占位文案均视为无实际内容。
+        assert!(card_is_empty(""));
+        assert!(card_is_empty("   \n"));
+        assert!(card_is_empty(PLACEHOLDER_SUMMARY));
+        // 有实质摘要就不算空（不误吞有信息量的卡）。
+        assert!(!card_is_empty("真实摘要内容"));
+    }
+
+    #[test]
+    fn alerted_marker_is_consumed_and_windowed() {
+        // 使用独立键避免与并行测试的全局 static 交叉干扰。
+        mark_alerted(301, "A1");
+        assert!(take_alerted(301, "A1"));
+        // 消费后不残留：同会话下一轮的空卡不会被误吞。
+        assert!(!take_alerted(301, "A1"));
+        // 未标记过的会话/注册返回 false。
+        assert!(!take_alerted(302, "A1"));
+    }
+
+    #[test]
+    fn clear_cache_for_owner_also_clears_alerted_marker() {
+        mark_alerted(311, "B1");
+        mark_alerted(312, "B1");
+        clear_cache_for_owner(311);
+        assert!(!take_alerted(311, "B1"));
+        assert!(take_alerted(312, "B1"));
+    }
+
+    #[test]
+    fn clear_alerted_drops_marker_for_new_message_end() {
+        mark_alerted(321, "C1");
+        clear_alerted(321, "C1");
+        // 新一轮已到达，旧标记不得再吞下一轮的卡片。
+        assert!(!take_alerted(321, "C1"));
+    }
+
+    #[test]
+    fn missing_outcome_yields_no_card() {
+        // 校验结算分支的判定前提：无缓存终态时既不是错误也不是“已完成”。
+        // （handler 对 None 直接 return，永不落入完成卡分支。）
+        let outcome: Option<LastOutcome> = take_cached_outcome(401, "D1");
+        assert!(outcome.is_none());
+    }
+
+    #[test]
+    fn model_error_message_reads_camel_and_snake_case() {
+        assert_eq!(
+            model_error_message(&json!({ "errorMessage": "http error 429: boom" })).as_deref(),
+            Some("http error 429: boom")
+        );
+        assert_eq!(
+            model_error_message(&json!({ "error_message": "x" })).as_deref(),
+            Some("x")
+        );
+        assert_eq!(model_error_message(&json!({ "errorMessage": "   " })), None);
+    }
+
+    #[test]
+    fn split_http_error_extracts_status_and_body() {
+        assert_eq!(
+            split_http_error("http error 429: {\"a\":1}"),
+            (Some("429"), "{\"a\":1}")
+        );
+        assert_eq!(
+            split_http_error("http error: transport"),
+            (None, "transport")
+        );
+        assert_eq!(split_http_error("pure"), (None, "pure"));
+    }
+
+    #[test]
+    fn error_detail_block_renders_usage_limit_payload() {
+        // 真实报错形状：rate limit 退避后最终仍超限。
+        let raw = r#"http error 429: {"type":"error","error":{"type":"GoUsageLimitError","message":"OpenCode Go usage limit reached (monthly, resets in 7d 2h)."},"metadata":{"workspace":"wrk_01","limitName":"monthly"}}"#;
+        let block = error_detail_block(raw);
+        assert!(block.contains("**HTTP 状态** 429"), "{block}");
+        assert!(block.contains("**错误类型** GoUsageLimitError"), "{block}");
+        assert!(
+            block.contains("OpenCode Go usage limit reached (monthly, resets in 7d 2h)."),
+            "{block}"
+        );
+        assert!(block.contains("**限额类型** monthly"), "{block}");
+        assert!(block.contains("**工作区** wrk_01"), "{block}");
+    }
+
+    #[test]
+    fn error_detail_block_falls_back_to_raw_body() {
+        let block = error_detail_block("http error 500: internal server error");
+        assert!(block.contains("**HTTP 状态** 500"), "{block}");
+        assert!(block.contains("internal server error"), "{block}");
+    }
+
+    #[test]
+    fn error_alert_summary_keeps_full_error_and_partial_output() {
+        let raw =
+            r#"http error 429: {"error":{"type":"GoUsageLimitError","message":"limit reached"}}"#;
+        let summary = error_alert_summary("error", Some(raw), "部分输出");
+        assert!(summary.contains("**停止原因** error"), "{summary}");
+        assert!(summary.contains("limit reached"), "{summary}");
+        assert!(summary.contains("**本轮输出**\n部分输出"), "{summary}");
+    }
+
+    #[test]
+    fn model_label_joins_provider_and_model() {
+        assert_eq!(
+            model_label(&json!({ "provider": "opencode", "model": "go" })),
+            "opencode/go"
+        );
+        assert_eq!(model_label(&json!({ "model": "go" })), "go");
+        assert_eq!(model_label(&json!({})), "");
     }
 
     #[test]
@@ -737,5 +1092,68 @@ mod tests {
         );
         assert!(!text.contains("SECRET-TOKEN"), "{text}");
         assert!(!text.contains("127.0.0.1"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod settle_scenario {
+    use super::*;
+
+    const OWNER: usize = 999_001;
+    const SESSION: &str = r"D:\tmp\settle-scenario";
+
+    fn error_outcome() -> LastOutcome {
+        LastOutcome {
+            text: String::new(),
+            stop: Some("error".into()),
+            error: Some(
+                r#"http error 429: {"type":"error","error":{"type":"GoUsageLimitError","message":"limit reached"},"metadata":{"workspace":"wrk_01","limitName":"monthly"}}"#.into(),
+            ),
+            model: "opencode-go/gpt-6-luna".into(),
+        }
+    }
+
+    /// 模拟：错误轮 MessageEnd -> AgentSettled，随后再来一次 AgentSettled（旧 DLL 的重复路径）。
+    #[test]
+    fn scenario_error_then_duplicate_settle() {
+        // 1) MessageEnd 缓存错误终态
+        cache_outcome(OWNER, SESSION, error_outcome(), 8000);
+        // 2) 第一次结算：应出错误卡并打告警标记
+        let first = take_cached_outcome(OWNER, SESSION).expect("必须有终态");
+        assert!(is_error_stop_text(first.stop.as_deref()));
+        mark_alerted(OWNER, SESSION);
+        // 3) 第二次结算：没有缓存终态 -> 必须直接跳过，不能出完成卡
+        let second = take_cached_outcome(OWNER, SESSION);
+        assert!(second.is_none(), "重复结算不得拿到终态");
+        // 即使有人错误地走到完成分支，空摘要也会被告警标记拦下
+        assert!(card_is_empty(""));
+        assert!(take_alerted(OWNER, SESSION));
+        clear_cache_for_owner(OWNER);
+    }
+
+    /// 模拟：错误轮之后用户发起新一轮并正常完成 -> 必须正常出完成卡。
+    #[test]
+    fn scenario_error_then_new_turn_still_notifies() {
+        cache_outcome(OWNER + 1, SESSION, error_outcome(), 8000);
+        let _ = take_cached_outcome(OWNER + 1, SESSION);
+        mark_alerted(OWNER + 1, SESSION);
+        // 新一轮 MessageEnd 到达：清除旧标记
+        clear_alerted(OWNER + 1, SESSION);
+        cache_outcome(
+            OWNER + 1,
+            SESSION,
+            LastOutcome {
+                text: "新一轮的真实产出".into(),
+                stop: Some("stop".into()),
+                ..LastOutcome::default()
+            },
+            8000,
+        );
+        let last = take_cached_outcome(OWNER + 1, SESSION).expect("终态");
+        assert!(!is_error_stop_text(last.stop.as_deref()));
+        assert!(!card_is_empty(&last.text));
+        // 旧标记已被清除，不会吞掉这张卡
+        assert!(!take_alerted(OWNER + 1, SESSION));
+        clear_cache_for_owner(OWNER + 1);
     }
 }
