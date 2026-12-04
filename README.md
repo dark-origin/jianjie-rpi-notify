@@ -77,3 +77,23 @@ provider 定位。
 - **发送的数据**：本轮最后一条 assistant 正文（不做脱敏），按 `max_result_length` 限长后截取 `max_context_chars` 送入模型；凭据不发送，仅以 Bearer 头认证。
 - **凭据来源**：运行时从 `~/.rpi/agent/models.json` 按 `model` ID 解析 provider 的 `baseUrl` 与 `apiKey`，不写入日志。
 - **失败回退**：`enabled: false`、凭据缺失或请求失败时，卡片直推原文截断，并在卡片分区展示失败原因；错误仅写 stderr，不阻塞宿主。
+
+## Changelog
+
+### 0.2.0（2026-12-04）
+
+- **错误告警携带完整模型错误**：从 `MessageEnd` 载荷的 `errorMessage` 提取 provider 错误原文，
+  卡片展示 HTTP 状态 / 错误类型 / 错误信息 / 限额类型 / 工作区，并附原始响应 JSON
+  （结构化解析失败时整体原文回退）。
+- **结算统一出卡**：卡片只在 `AgentSettled` 发一次。`MessageEnd` 仅缓存本轮最终 assistant
+  终态（正文 / `stopReason` / `errorMessage` / `model`）；无终态不出卡；重试中的失败尝试
+  不再单独告警；同一轮不会出现「错误告警 + 任务完成」两条相互矛盾的通知。
+- **告警后过滤**：发出错误告警后，下一张摘要为空或仅为占位文案的「任务完成」卡直接丢弃
+  （标记按 owner+会话记录，5 分钟窗口；新一轮 `MessageEnd` 到达即清除）。
+- **完成卡补齐模型字段**：卡片「模型」栏显示 `provider/model`（如 `opencode-go/gpt-6-luna`）。
+- 新增回归测试覆盖错误提取、原始 JSON 保留、重复结算与告警标记生命周期（共 43 项）。
+
+### 0.1.3（2026-11-30）
+
+- 支持人工介入工具（`ask_user`）通知卡。
+- summarizer 拆分 `provider` 与 `model` 配置项，修复含斜杠模型 ID 404。
